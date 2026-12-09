@@ -44,5 +44,12 @@ coverage.xml
 /campaign.local.yaml
 /production_manifest.local.yaml
 
+# Root-level inputs and outputs of the documented real-data workflow
+# (calibrate --panel panel.parquet, etl-binance-backfill --symbols-file symbols.txt,
+#  ratify-prod --signature prod.sig)
+/*.parquet
+/symbols.txt
+/*.sig
+
 # uv lockfile is machine-generated for local runs
 /uv.lock
