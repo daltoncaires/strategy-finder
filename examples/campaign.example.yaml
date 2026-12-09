@@ -1,0 +1,99 @@
+# Campaign dependency file for `strategy-finder run-campaign` / `run-queue`.
+# Validate with:
+#   python -c "from strategy_finder.orchestration.config import load_campaign_config as l; print(l('examples/campaign.example.yaml'))"
+# Every key below is required unless a default is shown; unknown keys are rejected.
+
+lakehouse_root: lakehouse
+manifest_path: examples/production_manifest.example.yaml
+cache_dir: cache
+manifest_start_utc: "2024-01-01T00:00:00Z"
+manifest_end_utc: "2024-12-31T00:00:00Z"
+
+# Stage 03 — capital, capacity and friction gate (all in BRL unless named otherwise).
+feasibility:
+  initial_capital_brl: 5000.0
+  usd_brl_rate: 5.15
+  annual_hurdle_brl: 550.0
+  expected_annual_gross_return_brl: 1800.0
+  max_gross_leverage: 3.0
+  target_concurrent_positions: 3
+  maker_ratio: 0.5
+  median_spread_bps: 1.8
+  bar_volatility_pct: 0.42
+  avg_holding_bars: 24.0
+  min_notional_usdt: 5.0
+  adv_30d_usdt: 250000000.0
+
+# Stage 04 — campaign sizing.
+planned_bars: 105120          # 1m bars for one year
+min_required_bars: 40000
+dataset_merkle_root: null
+dataset_paths: []
+
+# Stage 05 — calibration registry entry (register it first with `calibrate --register`).
+calibration_hash: "0000000000000000000000000000000000000000000000000000000000000000"
+calibration_passed: false
+
+# Stage 06/07 — compiled panel cache and per-variant returns.
+returns_dir: returns
+usd_brl_rate: 5.15
+variant_indices: [0, 1, 2, 3]
+
+# Optional maintenance-margin ladder; omitted means a single 100x tier.
+brackets:
+  default:
+    - notional_cap_usdt: null
+      mmr: 0.005
+      ma: 0.0
+      max_leverage: 100.0
+
+# Stage 10 — artifact signing.
+signer_private_key: ~/.ssh/id_ed25519
+allowed_signers: ~/.ssh/allowed_signers
+production_manifest: examples/production_manifest.example.yaml
+
+# Stage 09 — dual-ledger BRL accounting. Values here are only used when
+# derive_econ_from_sim is false; otherwise they are overridden by the S07/S08
+# simulation output plus the PTAX/SOFUR snapshot.
+derive_econ_from_sim: true
+macro_lakehouse_root: lakehouse
+econ:
+  initial_capital_brl: 5000.0
+  strategy_return_usdt: 0.0
+  usd_brl_entry_ask: 5.15
+  usd_brl_exit_bid: 5.15
+  tesouro_selic_net_brl_return: 0.11
+  selic_effective_return: 0.11
+  sofr_return: 0.05
+  horizon_years: 1.0
+  max_drawdown_oos: 0.0
+  spot_fee: 0.001
+  ir_rate: 0.15
+  hedge_cost_annual: 0.0045
+
+# Stage 01/02 — omit `intelligence` to let Stage 01 discover mechanisms from
+# `literature_catalog` (a JSON file) or `literature_url` (an HTTP JSON endpoint).
+intelligence:
+  mechanism_family: FUNDING_IMBALANCE
+  market_friction: >-
+    Perpetual funding payments reprice crowded leverage every eight hours, so
+    the sign and size of the funding rate proxy the imbalance between longs and
+    shorts and mean-revert once the carry becomes expensive for the crowded side.
+  literature_ref: "docs/00-proposal-v0.1.md#funding-imbalance"
+  falsification_criterion: >-
+    The edge must disappear once funding, taker fees and 10 bps slippage are
+    charged, or fail the DSR threshold at the planned number of variants.
+  target_cadence: 5m
+  expected_holding_bars: [12, 36]
+  required_features: ["close", "last_funding_rate", "mark_price"]
+  planned_variant_count_m: 4
+discovery_limit: 3
+
+# Stage 08 — multiple-testing corrections.
+stage08_best_variant_idx: 0
+stage08_historical_trials: 0
+stage08_perturbed_oos_sharpe: null
+
+# DuckDB resource knobs for the PiT panel query.
+duckdb_memory_limit: 4GB
+duckdb_threads: 4

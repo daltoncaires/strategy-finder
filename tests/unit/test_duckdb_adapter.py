@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+import pytest
 
 from strategy_finder.adapters.duckdb_parquet_store import (
     DuckDBParquetLakehouse,
@@ -149,3 +150,178 @@ def test_rolling_universe_and_pit_panel(tmp_path: Path) -> None:
     assert (panel["available_at_us"] <= panel["decision_time_us"]).all()
     assert panel["best_bid"].null_count() == 0
     assert panel["is_funding_cut"].sum() > 0
+
+
+def test_panel_resamples_1m_klines_to_5m(tmp_path: Path) -> None:
+    _build_lakehouse(tmp_path)
+    lake = DuckDBParquetLakehouse(tmp_path)
+
+    panel = lake.load_point_in_time_panel(
+        symbols=["BTCUSDT"],
+        cadence="5m",
+        start_utc=BASE,
+        end_utc=BASE + timedelta(minutes=99),
+        decision_offset_ms=150,
+    ).collect()
+
+    assert panel.height == 20
+    first = panel.row(0, named=True)
+    assert first["timestamp_us"] == int((BASE + timedelta(minutes=5)).timestamp() * 1_000_000)
+    assert first["open"] == pytest.approx(100.0)
+    assert first["close"] == pytest.approx(100.04)
+    assert first["volume"] == pytest.approx(25.0)
+    assert (panel["available_at_us"] <= panel["decision_time_us"]).all()
+
+
+def test_panel_uses_index_price_when_available(tmp_path: Path) -> None:
+    _build_lakehouse(tmp_path)
+    ts = np.array(
+        [int((BASE + timedelta(minutes=i)).timestamp() * 1_000_000) for i in range(100)],
+        dtype=np.int64,
+    )
+    close = 100.0 + np.arange(100) * 0.01
+    _write(
+        tmp_path,
+        "index_1m",
+        pl.DataFrame(
+            {
+                "timestamp_us": ts,
+                "available_at_us": ts + 50_000,
+                "symbol": ["BTCUSDT"] * 100,
+                "index_price": close + 0.5,
+                "index_high": close * 1.001 + 0.5,
+                "index_low": close * 0.999 + 0.5,
+            }
+        ),
+    )
+    lake = DuckDBParquetLakehouse(tmp_path)
+    panel = lake.load_point_in_time_panel(
+        ["BTCUSDT"], "1m", BASE, BASE + timedelta(minutes=99), 150
+    ).collect()
+
+    assert panel["index_price"][0] == pytest.approx(100.5)
+    assert (panel["index_price"] - panel["mark_price"]).abs().max() == pytest.approx(0.5)
+
+
+def test_panel_aggregates_external_liquidations_per_bar(tmp_path: Path) -> None:
+    _build_lakehouse(tmp_path)
+    base_us = int(BASE.timestamp() * 1_000_000)
+    _write(
+        tmp_path,
+        "liquidations",
+        pl.DataFrame(
+            {
+                "timestamp_us": [base_us + 30_000_000, base_us + 40_000_000],
+                "available_at_us": [base_us + 30_050_000, base_us + 40_050_000],
+                "symbol": ["BTCUSDT", "BTCUSDT"],
+                "side": ["BUY", "SELL"],
+                "price": [100.0, 100.0],
+                "qty": [2.0, 1.0],
+                "notional_usdt": [200.0, 100.0],
+            }
+        ),
+    )
+    lake = DuckDBParquetLakehouse(tmp_path)
+    panel = lake.load_point_in_time_panel(
+        ["BTCUSDT"], "1m", BASE, BASE + timedelta(minutes=99), 150
+    ).collect()
+
+    assert panel["liquidation_buy_usdt"].sum() == pytest.approx(200.0)
+    assert panel["liquidation_sell_usdt"].sum() == pytest.approx(100.0)
+
+
+def _spec(min_age_days: int) -> UniverseFilterSpec:
+    return UniverseFilterSpec(
+        min_adv_30d_usdt=1e6,
+        max_spread_bps=5.0,
+        min_depth_10bps_usdt=1e5,
+        min_listing_age_days=min_age_days,
+        max_assets=5,
+    )
+
+
+def test_universe_falls_back_to_first_kline_age(tmp_path: Path) -> None:
+    _build_lakehouse(tmp_path)
+    lake = DuckDBParquetLakehouse(tmp_path)
+
+    as_of = BASE + timedelta(days=2)
+    assert lake.resolve_rolling_universe(as_of, _spec(2)) == ["BTCUSDT"]
+    assert lake.resolve_rolling_universe(as_of, _spec(3)) == []
+
+
+def test_universe_prefers_exchange_info_onboard_date(tmp_path: Path) -> None:
+    _build_lakehouse(tmp_path)
+    onboard = int((BASE + timedelta(days=1)).timestamp() * 1_000_000)
+    _write(
+        tmp_path,
+        "exchange_info",
+        pl.DataFrame(
+            {
+                "symbol": ["BTCUSDT"],
+                "onboard_date_us": [onboard],
+                "status": ["TRADING"],
+                "contract_type": ["PERPETUAL"],
+                "quote_asset": ["USDT"],
+                "ingested_at_us": [onboard + 1_000_000],
+            }
+        ),
+    )
+    lake = DuckDBParquetLakehouse(tmp_path)
+
+    # first_seen (BASE) would pass a 2-day filter, but exchangeInfo says 1 day.
+    as_of = BASE + timedelta(days=2)
+    assert lake.resolve_rolling_universe(as_of, _spec(2)) == []
+    assert lake.resolve_rolling_universe(as_of, _spec(1)) == ["BTCUSDT"]
+
+
+def test_duckdb_connection_honours_resource_knobs(tmp_path: Path) -> None:
+    lake = DuckDBParquetLakehouse(
+        tmp_path, memory_limit="1GB", threads=2, preserve_insertion_order=True
+    )
+    with lake._connect() as con:
+        threads = con.execute("SELECT current_setting('threads')").fetchone()[0]
+        memory = con.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+
+    assert int(threads) == 2
+    # DuckDB normalises 1GB to just under 1 GiB of usable memory.
+    assert memory.endswith(("MiB", "GiB"))
+
+
+def test_panel_prunes_unrequested_symbols(tmp_path: Path) -> None:
+    _build_lakehouse(tmp_path)
+    eth_path = (
+        tmp_path
+        / "curated_pit"
+        / "exchange=binance_usdm"
+        / "dataset=klines_1m"
+        / "symbol=ETHUSDT"
+        / "year=2025"
+        / "month=01"
+    )
+    eth_path.mkdir(parents=True)
+    ts = np.array(
+        [int((BASE + timedelta(minutes=i)).timestamp() * 1_000_000) for i in range(10)],
+        dtype=np.int64,
+    )
+    pl.DataFrame(
+        {
+            "timestamp_us": ts,
+            "available_at_us": ts + 50_000,
+            "symbol": ["ETHUSDT"] * 10,
+            "open": np.full(10, 50.0),
+            "high": np.full(10, 50.1),
+            "low": np.full(10, 49.9),
+            "close": np.full(10, 50.0),
+            "volume": np.full(10, 1.0),
+            "quote_volume": np.full(10, 50.0),
+            "trade_count": np.full(10, 10, dtype=np.int32),
+        }
+    ).write_parquet(eth_path / "part-000.parquet")
+
+    lake = DuckDBParquetLakehouse(tmp_path)
+    panel = lake.load_point_in_time_panel(
+        ["BTCUSDT"], "1m", BASE, BASE + timedelta(minutes=99), 150
+    ).collect()
+
+    assert panel.height == 100
+    assert panel["symbol"].unique().to_list() == ["BTCUSDT"]

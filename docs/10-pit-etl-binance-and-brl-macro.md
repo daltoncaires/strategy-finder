@@ -597,3 +597,63 @@ class BrazilianMacroBenchmarkETL:
 * **Profundidade de Livro (L2 opcional, L1 como fallback):** `depth_10bps_usdt` pode ser calculado a partir de snapshots L2 externos via `L2DepthSource` — `ParquetL2DepthSource` lê partições Hive `symbol=/year=/month=` com colunas `timestamp_us, symbol, side, price, qty` e agrega o notional dentro de ±10 bps do mid. Sem fonte L2, o ETL usa o notional L1 (`best_bid * best_bid_qty + best_ask * best_ask_qty`) e grava `depth_source = 'L1_PROXY'`; com L2, grava `depth_source = 'L2_10BPS'`. O Estágio 07 consome o valor final como limite conservador de impacto.
 
 ---
+## 6. Operação dos ETLs (backfill, listagem, câmbio e cobertura)
+
+### 6.1 Backfill em lote (`etl-binance-backfill`)
+
+`etl-binance` ingere um par símbolo-mês por invocação. Para popular o lakehouse inteiro use o backfill, que itera símbolos e meses, aplica *retry* exponencial em erros de rede e é idempotente por partição:
+
+```bash
+strategy-finder etl-binance-backfill \
+  --start 2024-01 \
+  --end 2024-12 \
+  --symbols-file ./symbols.txt \
+  --lakehouse ./lakehouse \
+  --max-retries 3 \
+  --retry-backoff-sec 2.0
+```
+
+* `--symbols` aceita CSV (`BTCUSDT,ETHUSDT`); `--symbols-file` lê um símbolo por linha e ignora `#` comentários. As duas fontes são unidas e deduplicadas.
+* `--skip-existing` (padrão `true`) pula o mês quando `dataset=klines_1m/symbol=.../year=.../month=.../part-000.parquet` já existe. Use `--no-skip-existing` para forçar reingestão.
+* A saída é um JSON com `symbols`, `months`, `ingested`, `skipped` e `failures`. Erros de rede (`httpx.HTTPError`) são repetidos até `max_retries` com espera `retry_backoff_sec * 2**attempt`; ao esgotar, o par vai para `failures` e o loop continua.
+* O comando **não** aplica rate-limit próprio: a Binance Vision responde por arquivo estático e o backoff cobre apenas falhas transitórias. Para catálogos grandes, rode por faixas de meses e monitore `failures`.
+
+### 6.2 Snapshot de listagem (`ingest-exchange-info`)
+
+`resolve_rolling_universe` precisa da data real de listagem para não confundir "primeiro kline baixado" com "primeiro dia do contrato". O comando grava um snapshot de `exchangeInfo`:
+
+```bash
+strategy-finder ingest-exchange-info --lakehouse ./lakehouse --as-of 2026-12-08
+```
+
+Layout: `dataset=exchange_info/snapshot_date=YYYY-MM-DD/exchange_info.parquet`, com `symbol`, `onboard_date_us`, `status`, `contract_type`, `quote_asset` e `ingested_at_us`. Quando o dataset existe, o universo usa `onboard_date_us` e cai para o primeiro kline apenas se o símbolo não estiver no snapshot — o que remove o viés de seleção de depender de quais arquivos foram baixados. O filtro de idade continua sendo aplicado sobre `as_of_utc`, então snapshots antigos não introduzem *look-ahead*.
+
+### 6.3 Câmbio e juros externos (`etl-fx`)
+
+O duplo ledger BRL e o Gate 09 não podem usar taxa fixa. `etl-fx` baixa PTAX (BCB Olinda) e SOFR (FRED):
+
+```bash
+strategy-finder etl-fx --start 2024-01-01 --end 2024-12-31 --lakehouse ./lakehouse
+```
+
+Grava `dataset=PTAX_USDBRL/year=YYYY/rates.parquet` e `dataset=SOFR/year=YYYY/rates.parquet`. `load_macro_snapshot(lakehouse_root, start, end)` combina PTAX, Tesouro Selic e SOFR no dicionário aceito por `macro_overrides` do Estágio 09: `usd_brl_entry_ask`, `usd_brl_exit_bid`, `tesouro_selic_net_brl_return`, `selic_effective_return`, `horizon_years` e `sofr_return`. Com `derive_econ_from_sim: true`, esses valores substituem o bloco `econ` do YAML, e `usd_brl_entry_ask` também substitui `usd_brl_rate` como taxa inicial de microestrutura do Estágio 07. `usd_brl_rate` no YAML permanece como *fallback* quando não há partição PTAX no intervalo.
+
+### 6.4 Índice, liquidações e cobertura de profundidade
+
+* **Índice (`index_1m`)** — `etl-binance` também baixa `indexPriceKlines`, gravando `index_price/index_high/index_low`. O painel PiT usa `index_price` quando o dataset existe e cai para `mark_price` caso contrário, viabilizando `BASIS_CONVERGENCE`.
+* **Liquidações (`liquidations`)** — a Binance Vision não publica histórico de liquidações. `--liquidations-root` aponta para um arquivo Hive externo (`symbol=/year=/month=`) com `timestamp_us, symbol, side, price, qty`; o ETL agrega notional por lado e grava `liquidation_buy_usdt`/`liquidation_sell_usdt`, viabilizando `LIQUIDATION_CASCADE`. Sem a fonte, o painel traz zeros explícitos — a família não deve ser aprovada nesse cenário.
+* **Cobertura (`depth-coverage`)** — `strategy-finder depth-coverage --lakehouse ./lakehouse` retorna `rows`, `l2_rows`, `l1_rows` e `l2_share` a partir de `depth_source`. Rode antes de aprovar campanhas de microestrutura.
+
+**Limitação material:** sem `--l2-depth-root`, todo `depth_10bps_usdt` é `L1_PROXY`, ou seja, apenas o notional no melhor bid/ask. O impacto de mercado para ordens maiores é **subestimado**, e o Estágio 07 trata esse valor como piso conservador de liquidez, não como profundidade executável. `l2_share` abaixo de ~0.9 significa que a simulação não modela *book walking* e que o custo real tende a ser maior que o simulado.
+
+### 6.5 Escala da consulta PiT
+
+`DuckDBParquetLakehouse` expõe três controles por consulta:
+
+| Parâmetro | Padrão | Efeito |
+| --- | --- | --- |
+| `memory_limit` | `4GB` | Teto do buffer pool do DuckDB; ao exceder, ele derrama para disco em vez de falhar. |
+| `threads` | `4` | Paralelismo de leitura/agregação. |
+| `preserve_insertion_order` | `False` | Desliga a preservação de ordem para reduzir memória em agregações grandes. |
+
+Todos são configuráveis no YAML da campanha (`duckdb_memory_limit`, `duckdb_threads`) e chegam ao adaptador via `_build_deps`. Além disso, cada CTE do painel (klines, marks, index, book, funding, metrics, liquidações) filtra `symbol IN (SELECT symbol FROM symbols_filter)`; como `symbol` é coluna de partição Hive, o DuckDB poda arquivos antes de lê-los, e o custo passa a depender dos símbolos pedidos, não do tamanho total do lakehouse. Mesmo assim, meses muito distantes de `start_utc/end_utc` ainda são visitados para metadados: para janelas longas, prefira baixar apenas os meses necessários e mantenha `max_assets` do universo limitado.

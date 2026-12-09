@@ -515,3 +515,149 @@ async def test_report_artifact_halted_unknown_artifact_is_noop() -> None:
         assert result is None
     finally:
         await engine.dispose()
+
+
+async def test_create_campaign_requires_existing_hypothesis() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    try:
+        with pytest.raises(KeyError, match="Hypothesis not found"):
+            await repo.create_campaign("MISSING_HYPOTHESIS")
+    finally:
+        await engine.dispose()
+
+
+async def test_create_campaign_pins_registered_hypothesis() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    code = f"CAMP_{uuid4().hex[:12].upper()}"
+    try:
+        await repo.register_ranked_hypotheses(
+            [
+                {
+                    "code": code,
+                    "mechanism_family": "FUNDING_IMBALANCE",
+                    "economic_rationale": (
+                        "Funding carry convergence for the campaign bootstrap test. " * 2
+                    ),
+                    "falsification_criterion": (
+                        "Funding extremes must not predict positive net returns."
+                    ),
+                    "target_cadence": "1m",
+                    "evoi_priority_score": 2.0,
+                }
+            ]
+        )
+        campaign_id = await repo.create_campaign(code, initial_capital_brl=7500.0)
+        ctx = await repo.load_campaign(campaign_id)
+        assert ctx.current_state == CampaignState.HYPOTHESIS_FORMULATED
+        assert ctx.initial_capital_brl == pytest.approx(7500.0)
+        async with engine.connect() as conn:
+            pinned = (
+                await conn.execute(
+                    text(
+                        "SELECT h.code FROM research_campaigns c "
+                        "JOIN hypotheses h ON c.hypothesis_id = h.hypothesis_id "
+                        "WHERE c.campaign_id = :cid"
+                    ),
+                    {"cid": campaign_id},
+                )
+            ).scalar_one()
+        assert pinned == code
+    finally:
+        await engine.dispose()
+
+
+async def test_calibration_registry_roundtrip() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    passed_hash = uuid4().hex + uuid4().hex
+    failed_hash = uuid4().hex + uuid4().hex
+    try:
+        await repo.register_calibration(passed_hash, True, {"regimes": []})
+        await repo.register_calibration(failed_hash, False, {"regimes": []})
+        assert await repo.is_calibration_passed(passed_hash) is True
+        assert await repo.is_calibration_passed(failed_hash) is False
+        assert await repo.is_calibration_passed(uuid4().hex + uuid4().hex) is False
+    finally:
+        await engine.dispose()
+
+
+async def test_pit_snapshot_persisted_when_data_locked() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    merkle_root = uuid4().hex + uuid4().hex
+    calibration_hash = uuid4().hex + uuid4().hex
+    try:
+        campaign_id = await _seed_campaign(engine, CampaignState.CAMPAIGN_DESIGNED)
+        ctx = await repo.load_campaign(campaign_id)
+        await repo.commit_stage(
+            ctx.campaign_id,
+            ctx.current_state,
+            StageOutcome(
+                next_state=CampaignState.PIT_DATA_LOCKED,
+                evidence_payload={
+                    "dataset_merkle_root": merkle_root,
+                    "calibration_hash": calibration_hash,
+                    "dataset_files": 2,
+                },
+            ),
+            actor="test",
+        )
+        async with engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        "SELECT calibration_hash, calibration_passed FROM pit_dataset_snapshots "
+                        "WHERE dataset_merkle_root = :root"
+                    ),
+                    {"root": merkle_root},
+                )
+            ).one()
+            linked = (
+                await conn.execute(
+                    text(
+                        "SELECT snapshot_id FROM research_campaigns WHERE campaign_id = :cid"
+                    ),
+                    {"cid": campaign_id},
+                )
+            ).scalar_one()
+        assert row[0] == calibration_hash
+        assert row[1] is True
+        assert linked is not None
+    finally:
+        await engine.dispose()
+
+
+async def test_fetch_simulation_runs_and_list_runnable() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    try:
+        campaign_id = await _seed_campaign(engine, CampaignState.COMPILED_DAG)
+        ctx = await repo.load_campaign(campaign_id)
+        await repo.commit_stage(
+            ctx.campaign_id,
+            ctx.current_state,
+            StageOutcome(
+                next_state=CampaignState.SIMULATION_COMPLETED,
+                evidence_payload={
+                    "variants": [
+                        {"variant_index": 0, "sharpe_raw_is": 0.3, "liquidation_occurred": False},
+                        {"variant_index": 1, "sharpe_raw_is": 0.1, "liquidation_occurred": True},
+                    ]
+                },
+            ),
+            actor="test",
+        )
+        runs = await repo.fetch_simulation_runs(campaign_id)
+        assert [int(run["variant_index"]) for run in runs] == [0, 1]
+        assert runs[1]["liquidation_occurred"] is True
+        runnable = await repo.list_runnable_campaigns(limit=100)
+        assert campaign_id in runnable
+    finally:
+        await engine.dispose()

@@ -3,19 +3,40 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
+from datetime import date
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
+import httpx
+import numpy as np
 import typer
 import yaml
+
+from strategy_finder.orchestration.config import (
+    BracketTier,
+    CampaignConfig,
+    load_campaign_config,
+)
+from strategy_finder.orchestration.logging import configure_logging
 
 app = typer.Typer(
     name="strategy-finder",
     help="Autonomous Economic Discovery Engine for Binance USD-M Futures.",
     no_args_is_help=True,
 )
+
+
+@app.callback()
+def _configure(
+    log_level: str = typer.Option("INFO", "--log-level", help="Logging level"),
+    log_json: bool = typer.Option(False, "--log-json", help="Render structured JSON logs"),
+) -> None:
+    """Configure process-wide structured logging."""
+    configure_logging(log_level, log_json)
 
 
 def _db_url() -> str:
@@ -55,27 +76,124 @@ def etl_binance(
     l2_depth_root: Path | None = typer.Option(
         None, help="Root of external L2 depth partitions (symbol=/year=/month=)"
     ),
+    liquidations_root: Path | None = typer.Option(
+        None, help="Root of external liquidation partitions (symbol=/year=/month=)"
+    ),
 ) -> None:
-    """Ingest Binance USD-M PiT data (klines, mark, funding, book, metrics).
+    """Ingest Binance USD-M PiT data (klines, mark, index, funding, book, metrics).
 
     Use --l2-depth-root to replace the L1 depth proxy with L2 snapshots stored as
     symbol=/year=/month= Parquet partitions (timestamp_us, symbol, side, price,
-    qty). Rows without an L2 snapshot keep depth_source='L1_PROXY'.
+    qty). Use --liquidations-root for an external historical liquidation archive;
+    Binance Vision has no historical liquidation dataset.
     """
     from strategy_finder.etl.binance_usdm_etl import BinanceUsdmVisionETL
     from strategy_finder.etl.book_depth import ParquetL2DepthSource
+    from strategy_finder.etl.liquidations import ParquetLiquidationSource
 
     source = ParquetL2DepthSource(l2_depth_root) if l2_depth_root else None
+    liquidations = ParquetLiquidationSource(liquidations_root) if liquidations_root else None
     records = asyncio.run(
-        BinanceUsdmVisionETL(lakehouse, l2_depth_source=source).ingest_month(
-            symbol, year, month
-        )
+        BinanceUsdmVisionETL(
+            lakehouse,
+            l2_depth_source=source,
+            liquidation_source=liquidations,
+        ).ingest_month(symbol, year, month)
     )
     for r in records:
         typer.echo(
             f"{r.dataset} {r.symbol} {r.year}-{r.month:02d} "
             f"rows={r.row_count} sha={r.sha256[:12]}"
         )
+
+
+@app.command("etl-binance-backfill")
+def etl_binance_backfill(
+    start: str = typer.Option(..., help="First month, YYYY-MM"),
+    end: str = typer.Option(..., help="Last month (inclusive), YYYY-MM"),
+    symbols: str | None = typer.Option(None, help="Comma-separated symbols"),
+    symbols_file: Path | None = typer.Option(None, help="File with one symbol per line"),
+    lakehouse: Path = typer.Option(Path("lakehouse"), help="Lakehouse root directory"),
+    l2_depth_root: Path | None = typer.Option(None, help="External L2 depth root"),
+    liquidations_root: Path | None = typer.Option(None, help="External liquidation root"),
+    max_retries: int = typer.Option(3, min=0, help="Retries per symbol-month"),
+    retry_backoff_sec: float = typer.Option(2.0, min=0.0, help="Exponential backoff base"),
+    skip_existing: bool = typer.Option(True, help="Skip months already ingested"),
+) -> None:
+    """Backfill several symbols/months with retries and idempotent skips."""
+    from strategy_finder.etl.binance_usdm_etl import BinanceUsdmVisionETL
+    from strategy_finder.etl.book_depth import ParquetL2DepthSource
+    from strategy_finder.etl.liquidations import ParquetLiquidationSource
+
+    symbol_list = _parse_symbols(symbols, symbols_file)
+    months = _month_range(start, end)
+    l2 = ParquetL2DepthSource(l2_depth_root) if l2_depth_root else None
+    liq = ParquetLiquidationSource(liquidations_root) if liquidations_root else None
+    etl = BinanceUsdmVisionETL(lakehouse, l2_depth_source=l2, liquidation_source=liq)
+
+    async def _run() -> dict[str, Any]:
+        ingested: list[dict[str, object]] = []
+        skipped: list[str] = []
+        failures: list[dict[str, str]] = []
+        for symbol in symbol_list:
+            for year, month in months:
+                if skip_existing and _partition_exists(lakehouse, "klines_1m", symbol, year, month):
+                    skipped.append(f"{symbol}:{year:04d}-{month:02d}")
+                    continue
+                for attempt in range(max_retries + 1):
+                    try:
+                        records = await etl.ingest_month(symbol, year, month)
+                        ingested.append(
+                            {
+                                "symbol": symbol,
+                                "period": f"{year:04d}-{month:02d}",
+                                "datasets": len(records),
+                            }
+                        )
+                        break
+                    except httpx.HTTPError as exc:
+                        if attempt >= max_retries:
+                            failures.append(
+                                {
+                                    "symbol": symbol,
+                                    "period": f"{year:04d}-{month:02d}",
+                                    "error": str(exc),
+                                }
+                            )
+                        else:
+                            await asyncio.sleep(retry_backoff_sec * (2**attempt))
+        return {
+            "symbols": len(symbol_list),
+            "months": len(months),
+            "ingested": ingested,
+            "skipped": skipped,
+            "failures": failures,
+        }
+
+    typer.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
+@app.command("ingest-exchange-info")
+def ingest_exchange_info(
+    lakehouse: Path = typer.Option(Path("lakehouse"), help="Lakehouse root directory"),
+    as_of: str | None = typer.Option(None, help="Snapshot date YYYY-MM-DD"),
+) -> None:
+    """Snapshot symbol onboarding dates and contract status from exchangeInfo."""
+    from strategy_finder.etl.binance_usdm_etl import BinanceUsdmVisionETL
+
+    snapshot = date.fromisoformat(as_of) if as_of else None
+    summary = asyncio.run(BinanceUsdmVisionETL(lakehouse).ingest_exchange_info(snapshot))
+    typer.echo(json.dumps(summary, indent=2))
+
+
+@app.command("depth-coverage")
+def depth_coverage(
+    lakehouse: Path = typer.Option(Path("lakehouse"), help="Lakehouse root directory"),
+) -> None:
+    """Report the share of bookTicker rows backed by real L2 depth."""
+    from strategy_finder.etl.book_depth import depth_coverage as coverage
+
+    typer.echo(json.dumps(coverage(lakehouse), indent=2))
 
 
 @app.command("etl-brl-macro")
@@ -85,12 +203,27 @@ def etl_brl_macro(
     lakehouse: Path = typer.Option(Path("lakehouse"), help="Lakehouse root directory"),
 ) -> None:
     """Ingest BCB SGS 11/432 and Tesouro Selic PiT benchmarks."""
-    from datetime import date
-
     from strategy_finder.etl.brl_macro_etl import BrazilianMacroBenchmarkETL
 
     hashes = asyncio.run(
         BrazilianMacroBenchmarkETL(lakehouse).build_and_persist_benchmarks(
+            date.fromisoformat(start), date.fromisoformat(end)
+        )
+    )
+    typer.echo(json.dumps(hashes, indent=2))
+
+
+@app.command("etl-fx")
+def etl_fx(
+    start: str = typer.Option(..., help="Start date YYYY-MM-DD"),
+    end: str = typer.Option(..., help="End date YYYY-MM-DD"),
+    lakehouse: Path = typer.Option(Path("lakehouse"), help="Lakehouse root directory"),
+) -> None:
+    """Ingest BCB PTAX (USD/BRL) and FRED SOFR PiT benchmarks."""
+    from strategy_finder.etl.fx_rates_etl import BrazilianFxRatesETL
+
+    hashes = asyncio.run(
+        BrazilianFxRatesETL(lakehouse).build_and_persist(
             date.fromisoformat(start), date.fromisoformat(end)
         )
     )
@@ -103,6 +236,10 @@ def calibrate(
     manifest: Path = typer.Option(..., help="StrategyManifest v1 YAML (variant spec)"),
     work_dir: Path = typer.Option(Path("calibration_out")),
     trials: int = typer.Option(10, min=1, help="Trials per regime"),
+    usd_brl: float = typer.Option(5.5, min=0.0, help="USD/BRL rate for the ledger"),
+    register: bool = typer.Option(
+        True, "--register/--no-register", help="Persist hash in PostgreSQL"
+    ),
 ) -> None:
     """Run the Spike-and-Recovery calibration suite and print the certification hash."""
     import polars as pl
@@ -129,9 +266,23 @@ def calibrate(
         stage08_validator=Stage08ValidatorAdapter(),
         brackets_by_symbol={s: [bracket] for s in symbols},
         work_dir=work_dir,
-        micro_cfg=MicrostructureConfig(usd_brl_initial_rate=5.5),
+        micro_cfg=MicrostructureConfig(usd_brl_initial_rate=usd_brl),
     )
     report = suite.run_full_calibration(real_panel, [spec], trials_per_regime=trials)
+    if register:
+        repo, engine = _make_repo(_db_url())
+
+        async def _persist() -> None:
+            try:
+                await repo.register_calibration(
+                    report.calibration_hash,
+                    bool(report.overall_passed),
+                    {"regimes": [r.__dict__ for r in report.regimes]},
+                )
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_persist())
     typer.echo(
         json.dumps(
             {
@@ -144,11 +295,101 @@ def calibrate(
     )
 
 
-def _build_deps(config: dict[str, Any]) -> Any:
-    import numpy as np
+def _parse_symbols(symbols: str | None, symbols_file: Path | None) -> list[str]:
+    values: list[str] = []
+    if symbols:
+        values.extend(part.strip() for part in symbols.split(",") if part.strip())
+    if symbols_file is not None:
+        for line in symbols_file.read_text(encoding="utf-8").splitlines():
+            token = line.strip().split("#", 1)[0].strip()
+            if token:
+                values.append(token)
+    if not values:
+        raise typer.BadParameter("Provide --symbols or --symbols-file.")
+    return sorted(set(values))
 
+
+def _month_range(start: str, end: str) -> list[tuple[int, int]]:
+    start_year, start_month = (int(part) for part in start.split("-"))
+    end_year, end_month = (int(part) for part in end.split("-"))
+    if not 1 <= start_month <= 12 or not 1 <= end_month <= 12:
+        raise typer.BadParameter("Months must be between 01 and 12.")
+    months: list[tuple[int, int]] = []
+    year, month = start_year, start_month
+    while (year, month) <= (end_year, end_month):
+        months.append((year, month))
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    return months
+
+
+def _partition_exists(
+    lakehouse: Path, dataset: str, symbol: str, year: int, month: int
+) -> bool:
+    path = (
+        Path(lakehouse)
+        / "curated_pit"
+        / "exchange=binance_usdm"
+        / f"dataset={dataset}"
+        / f"symbol={symbol}"
+        / f"year={year:04d}"
+        / f"month={month:02d}"
+        / "part-000.parquet"
+    )
+    return path.exists()
+
+
+def _returns_provider(cfg: CampaignConfig) -> Any:
+    import polars as pl
+
+    from strategy_finder.orchestration.pipeline import ReturnsBundle
+
+    def _provider(ctx: Any) -> ReturnsBundle:
+        if cfg.returns_parquet:
+            frame = pl.read_parquet(cfg.returns_parquet)
+            matrix = frame["net_return"].to_numpy().reshape(-1, 1).astype(np.float64)
+            best = 0 if matrix.shape[1] == 1 else cfg.stage08_best_variant_idx
+            best = min(max(best, 0), matrix.shape[1] - 1)
+            return ReturnsBundle(matrix=matrix, best_variant_idx=best)
+
+        series: list[np.ndarray] = []
+        liquidated: list[bool] = []
+        for variant_index in cfg.variant_indices:
+            path = (
+                Path(cfg.returns_dir)
+                / f"{ctx.campaign_id}_v{variant_index:03d}_returns.parquet"
+            )
+            if not path.exists():
+                raise RuntimeError(f"Stage 07 returns not found: {path}")
+            frame = pl.read_parquet(path)
+            series.append(frame["net_return"].to_numpy().astype(np.float64))
+            if "liquidated" in frame.columns:
+                liquidated.append(bool(frame["liquidated"].any()))
+            else:
+                liquidated.append(False)
+        if len({len(column) for column in series}) != 1:
+            raise RuntimeError("Variant returns have different lengths; re-run Stage 07.")
+        matrix = np.column_stack(series)
+
+        def _sharpe(column: np.ndarray) -> float:
+            tail = column[1:]
+            std = float(np.std(tail, ddof=1)) if tail.size > 1 else 0.0
+            return float(np.mean(tail) / std) if std > 1e-12 else 0.0
+
+        survivors = [i for i, flag in enumerate(liquidated) if not flag] or list(
+            range(len(series))
+        )
+        best = max(survivors, key=lambda i: _sharpe(series[i]))
+        return ReturnsBundle(matrix=matrix, best_variant_idx=best)
+
+    return _provider
+
+
+def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> Any:
     from strategy_finder.adapters.duckdb_parquet_store import DuckDBParquetLakehouse
     from strategy_finder.adapters.ssh_signer import SshManifestSigner
+    from strategy_finder.etl.fx_rates_etl import load_macro_snapshot
     from strategy_finder.orchestration.file_store import (
         CachePanelLoader,
         FileManifestStore,
@@ -158,7 +399,6 @@ def _build_deps(config: dict[str, Any]) -> Any:
     from strategy_finder.orchestration.pipeline import PipelineDependencies
     from strategy_finder.stages.s01_economic_intelligence import (
         HttpJsonLiteratureCatalog,
-        IntelligenceBrief,
         JsonLiteratureCatalog,
     )
     from strategy_finder.stages.s03_feasibility import FeasibilityInput
@@ -172,82 +412,169 @@ def _build_deps(config: dict[str, Any]) -> Any:
     from strategy_finder.stages.s09_economic_qualification import BRLAccountingInputs
     from strategy_finder.stages.s10_decision_knowledge import Stage10DecisionKnowledge
 
-    root = Path(config.get("lakehouse_root", "lakehouse"))
+    cfg = config if isinstance(config, CampaignConfig) else CampaignConfig.model_validate(config)
+    root = Path(cfg.lakehouse_root)
     store = FileManifestStore(
-        manifest_path=Path(config["manifest_path"]),
-        cache_dir=Path(config.get("cache_dir", "cache")),
-        start_utc=utc_from_iso(config["manifest_start_utc"]),
-        end_utc=utc_from_iso(config["manifest_end_utc"]),
+        manifest_path=Path(cfg.manifest_path),
+        cache_dir=Path(cfg.cache_dir),
+        start_utc=utc_from_iso(cfg.manifest_start_utc),
+        end_utc=utc_from_iso(cfg.manifest_end_utc),
     )
     compiler = Stage06DeclarativeCompiler(
-        lakehouse=DuckDBParquetLakehouse(root), manifest_store=store
+        lakehouse=DuckDBParquetLakehouse(
+            root,
+            memory_limit=cfg.duckdb_memory_limit,
+            threads=cfg.duckdb_threads,
+        ),
+        manifest_store=store,
     )
-    brackets = config.get("brackets") or {
-        "default": [{"notional_cap_usdt": None, "mmr": 0.005, "ma": 0.0, "max_leverage": 100.0}]
+    brackets = cfg.brackets or {
+        "default": [
+            BracketTier(
+                notional_cap_usdt=None,
+                mmr=0.005,
+                ma=0.0,
+                max_leverage=100.0,
+            )
+        ]
     }
     brackets_by_symbol: dict[str, list[NotionalMarginBracket]] = {}
-    for sym, tiers in brackets.items():
-        brackets_by_symbol[sym] = [
+    for symbol, tiers in brackets.items():
+        brackets_by_symbol[symbol] = [
             NotionalMarginBracket(
                 float("inf")
-                if t.get("notional_cap_usdt") is None
-                else float(t["notional_cap_usdt"]),
-                float(t["mmr"]),
-                float(t["ma"]),
-                float(t["max_leverage"]),
+                if tier.notional_cap_usdt is None
+                else float(tier.notional_cap_usdt),
+                float(tier.mmr),
+                float(tier.ma),
+                float(tier.max_leverage),
             )
-            for t in tiers
+            for tier in tiers
         ]
-    cache_dir = Path(config.get("cache_dir", "cache"))
+    macro_overrides = None
+    if cfg.derive_econ_from_sim:
+        macro_overrides = load_macro_snapshot(
+            cfg.macro_lakehouse_root or cfg.lakehouse_root,
+            utc_from_iso(cfg.manifest_start_utc).date(),
+            utc_from_iso(cfg.manifest_end_utc).date(),
+        )
+
+    sim_usd_brl = float(cfg.usd_brl_rate)
+    if macro_overrides and macro_overrides.get("usd_brl_entry_ask"):
+        sim_usd_brl = float(macro_overrides["usd_brl_entry_ask"])
     engine = Stage07UniversalResearchEngine(
-        data_loader=CachePanelLoader(cache_dir),
+        data_loader=CachePanelLoader(Path(cfg.cache_dir)),
         brackets_by_symbol=brackets_by_symbol,
-        output_dir=Path(config.get("returns_dir", "returns")),
-        micro_cfg=MicrostructureConfig(usd_brl_initial_rate=float(config["usd_brl_rate"])),
-        variant_indices=config.get("variant_indices", [0]),
+        output_dir=Path(cfg.returns_dir),
+        micro_cfg=MicrostructureConfig(usd_brl_initial_rate=sim_usd_brl),
+        variant_indices=cfg.variant_indices,
     )
     signer = SshManifestSigner(
-        private_key_path=Path(config["signer_private_key"]).expanduser(),
-        allowed_signers_file=Path(config["allowed_signers"]).expanduser(),
+        private_key_path=Path(cfg.signer_private_key).expanduser(),
+        allowed_signers_file=Path(cfg.allowed_signers).expanduser(),
     )
-    returns_path = config.get("returns_parquet")
-
-    def _returns_provider(_ctx: Any) -> Any:
-        import polars as pl
-
-        if not returns_path:
-            raise RuntimeError("Config must provide 'returns_parquet' for Stage 08.")
-        df = pl.read_parquet(returns_path)
-        return df["net_return"].to_numpy().reshape(-1, 1).astype(np.float64)
-
     literature_source = None
-    if config.get("literature_catalog"):
-        literature_source = JsonLiteratureCatalog(Path(config["literature_catalog"]))
-    elif config.get("literature_url"):
-        literature_source = HttpJsonLiteratureCatalog(str(config["literature_url"]))
+    if cfg.literature_catalog:
+        literature_source = JsonLiteratureCatalog(Path(cfg.literature_catalog))
+    elif cfg.literature_url:
+        literature_source = HttpJsonLiteratureCatalog(cfg.literature_url)
 
-    return PipelineDependencies(
-        intelligence_brief=(
-            IntelligenceBrief(**config["intelligence"]) if config.get("intelligence") else None
-        ),
+    deps = PipelineDependencies(
+        intelligence_brief=cfg.intelligence.to_brief() if cfg.intelligence else None,
         literature_source=literature_source,
-        feasibility_input=FeasibilityInput(**config["feasibility"]),
-        planned_bars=int(config["planned_bars"]),
-        dataset_merkle_root=config.get("dataset_merkle_root"),
-        dataset_paths=[Path(p) for p in config.get("dataset_paths", [])] or None,
-        calibration_hash=config["calibration_hash"],
-        calibration_passed=bool(config["calibration_passed"]),
+        hypothesis_catalog=repo,
+        discovery_limit=cfg.discovery_limit,
+        calibration_lookup=repo.is_calibration_passed if repo is not None else None,
+        feasibility_input=FeasibilityInput(**cfg.feasibility.model_dump()),
+        planned_bars=cfg.planned_bars,
+        min_required_bars=cfg.min_required_bars,
+        dataset_merkle_root=cfg.dataset_merkle_root,
+        dataset_paths=[Path(p) for p in cfg.dataset_paths] or None,
+        calibration_hash=cfg.calibration_hash,
+        calibration_passed=cfg.calibration_passed,
         compiler=compiler,
         engine=engine,
         stage08_validator=Stage08ScientificValidation(),
-        econ_inputs=BRLAccountingInputs(**config["econ"]),
+        econ_inputs=BRLAccountingInputs(**cfg.econ.model_dump()),
         stage10=Stage10DecisionKnowledge(
-            manifest_builder=StaticManifestBuilder(Path(config["production_manifest"])),
+            manifest_builder=StaticManifestBuilder(Path(cfg.production_manifest)),
             signer=signer,
         ),
-        stage08_returns_provider=_returns_provider,
-        stage08_best_variant_idx=int(config.get("stage08_best_variant_idx", 0)),
-        stage08_historical_trials=int(config.get("stage08_historical_trials", 0)),
+        stage08_returns_provider=_returns_provider(cfg),
+        stage08_best_variant_idx=cfg.stage08_best_variant_idx,
+        stage08_historical_trials=cfg.stage08_historical_trials,
+        stage08_perturbed_oos_sharpe=cfg.stage08_perturbed_oos_sharpe,
+        derive_econ_from_sim=cfg.derive_econ_from_sim,
+        macro_overrides=macro_overrides,
+    )
+    return deps
+
+
+@app.command("discover-hypotheses")
+def discover_hypotheses(
+    config: Path = typer.Option(..., help="Campaign dependency YAML"),
+) -> None:
+    """Run Stage 01 -> Stage 02 and persist the EVOI-ranked hypotheses."""
+    from strategy_finder.domain.state_machine import CampaignContext, CampaignState
+    from strategy_finder.orchestration.pipeline import build_stage_registry
+
+    cfg = load_campaign_config(config)
+    repo, engine = _make_repo(_db_url())
+
+    async def _run() -> Any:
+        try:
+            deps = _build_deps(cfg, repo)
+            registry = build_stage_registry(deps)
+            ctx = CampaignContext(
+                campaign_id=uuid4(),
+                hypothesis_id=uuid4(),
+                current_state=CampaignState.INTELLIGENCE_DRAFT,
+                last_evidence_hash="0" * 64,
+                initial_capital_brl=0.0,
+                allocated_compute_budget_sec=0.0,
+                consumed_compute_sec=0.0,
+            )
+            outcome = registry[CampaignState.INTELLIGENCE_DRAFT].execute(ctx)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            return outcome
+        finally:
+            await engine.dispose()
+
+    outcome = asyncio.run(_run())
+    typer.echo(json.dumps(outcome.evidence_payload, indent=2))
+
+
+@app.command("create-campaign")
+def create_campaign(
+    hypothesis_code: str = typer.Option(..., help="Existing hypothesis code"),
+    initial_capital_brl: float = typer.Option(5000.0, help="Initial capital in BRL"),
+    compute_budget_sec: float = typer.Option(3600.0, help="Compute budget in seconds"),
+) -> None:
+    """Create a campaign pinned to an already-registered hypothesis."""
+    repo, engine = _make_repo(_db_url())
+
+    async def _run() -> UUID:
+        try:
+            return await repo.create_campaign(
+                hypothesis_code,
+                initial_capital_brl=initial_capital_brl,
+                allocated_compute_budget_sec=compute_budget_sec,
+            )
+        finally:
+            await engine.dispose()
+
+    campaign_id = asyncio.run(_run())
+    typer.echo(
+        json.dumps(
+            {
+                "campaign_id": str(campaign_id),
+                "hypothesis_code": hypothesis_code,
+                "initial_capital_brl": initial_capital_brl,
+                "allocated_compute_budget_sec": compute_budget_sec,
+            },
+            indent=2,
+        )
     )
 
 
@@ -257,16 +584,15 @@ def run_campaign(
     config: Path = typer.Option(..., help="Campaign dependency YAML"),
 ) -> None:
     """Execute the deterministic 10-stage pipeline until a terminal state or SHADOW."""
-    from uuid import UUID
-
     from strategy_finder.orchestration.pipeline import build_stage_registry
     from strategy_finder.orchestration.runner import ScientificPipelineRunner
 
-    deps = _build_deps(yaml.safe_load(config.read_text("utf-8")))
+    cfg = load_campaign_config(config)
     repo, engine = _make_repo(_db_url())
 
     async def _run() -> Any:
         try:
+            deps = _build_deps(cfg, repo)
             runner = ScientificPipelineRunner(repo, build_stage_registry(deps))
             return await runner.run_campaign_until_stop(UUID(campaign_id))
         finally:
@@ -286,6 +612,47 @@ def run_campaign(
     )
 
 
+@app.command("run-queue")
+def run_queue(
+    config: Path = typer.Option(..., help="Campaign dependency YAML"),
+    limit: int = typer.Option(10, min=1, help="Campaigns per iteration"),
+    iterations: int = typer.Option(1, min=1, help="Polling iterations"),
+    sleep_seconds: float = typer.Option(60.0, min=0.0, help="Delay between iterations"),
+) -> None:
+    """Run every campaign still inside the autonomous pipeline."""
+    from strategy_finder.orchestration.pipeline import build_stage_registry
+    from strategy_finder.orchestration.runner import ScientificPipelineRunner
+
+    cfg = load_campaign_config(config)
+
+    async def _run() -> list[dict[str, Any]]:
+        repo, engine = _make_repo(_db_url())
+        results: list[dict[str, Any]] = []
+        try:
+            for iteration in range(iterations):
+                campaign_ids = await repo.list_runnable_campaigns(limit)
+                if not campaign_ids:
+                    break
+                for campaign_id in campaign_ids:
+                    deps = _build_deps(cfg, repo)
+                    runner = ScientificPipelineRunner(repo, build_stage_registry(deps))
+                    ctx = await runner.run_campaign_until_stop(campaign_id)
+                    results.append(
+                        {
+                            "campaign_id": str(ctx.campaign_id),
+                            "state": ctx.current_state.value,
+                            "evidence_hash": ctx.last_evidence_hash,
+                        }
+                    )
+                if iteration < iterations - 1:
+                    await asyncio.sleep(sleep_seconds)
+        finally:
+            await engine.dispose()
+        return results
+
+    typer.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
 @app.command("ratify-prod")
 def ratify_prod(
     campaign_id: str = typer.Option(..., help="Campaign UUID"),
@@ -298,8 +665,6 @@ def ratify_prod(
     ),
 ) -> None:
     """Verify the human SSH co-signature and promote SHADOW -> PRODUCTION."""
-    from uuid import UUID
-
     from strategy_finder.adapters.ssh_signer import (
         SignedManifestEnvelope,
         SshManifestSigner,

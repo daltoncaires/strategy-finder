@@ -411,3 +411,34 @@ class LiveArtifactGuardController:
 | **`PRODUCTION`** | `manifest.v1` + `prod-ratification.v1` (Operador) | **Habilitado** dentro do teto `allocated_capital_brl` | Envia `reduceOnly` imediato, grava `.lock` e transiciona para `RETIRED_DRIFT_HALTED`. |
 
 ---
+## 4. Fronteira com o Trader Bot (fora deste repositório)
+
+`LiveArtifactGuardController` depende da porta `BotRuntimeEnginePort`, implementada pelo **Trader Bot externo**:
+
+```python
+class BotRuntimeEnginePort(Protocol):
+    def evaluate_golden_case(
+        self,
+        spec: CompiledManifestSpec,
+        timestamp_utc: datetime,
+        symbol: str,
+    ) -> tuple[dict[str, float], float]: ...
+
+    async def flatten_all_positions_reduce_only(self, artifact_id: str) -> list[str]: ...
+```
+
+O que **este** repositório entrega:
+
+* o `StrategyManifest v1` assinado (`Stage10DecisionKnowledge` + `SshManifestSigner`);
+* o controlador de deriva, que decide `HALT`/`FLATTEN_AND_LOCK_ARTIFACT` e grava `.lock`;
+* o estado `10_ADMITTED_PRODUCTION` e a promoção via `ratify-prod` (co-assinatura humana);
+* o registro de `admitted_strategies` com `deployment_stage`.
+
+O que **falta** e não pode ser simulado aqui:
+
+1. **Runtime de execução** — loop de eventos que consome telemetria (fills, book, funding) e mantém posições; `BotRuntimeEnginePort` não tem implementação neste repo nem CLI própria.
+2. **Feed de telemetria ao vivo** — WebSocket de *user data* e *market data*, reconexão, *sequence gap* handling.
+3. **Gestão de ordens** — roteamento, cancelamento, `reduceOnly`, reconciliação de posição com a exchange.
+4. **Entrypoint de operação** — o bot precisa carregar o manifesto, rodar os *golden vectors* e só então aceitar `PRODUCTION`.
+
+Portanto `ratify-prod` leva a campanha até `10_ADMITTED_PRODUCTION` **no catálogo de governança**; operar capital real exige o bot externo implementando a porta e o feed. Enquanto isso, o estado máximo seguro é `SHADOW_INCUBATION`, onde o controlador valida deriva contra dados reais sem enviar ordens.

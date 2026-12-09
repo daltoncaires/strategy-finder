@@ -349,3 +349,33 @@ Ao término de cada campanha (seja por aprovação no Estágio 10 ou por rejeiç
 Essa atualização fecha o ciclo científico: o sistema aprende continuamente quais mecanismos econômicos sobrevivem aos custos reais da Binance e ao *hurdle* do Tesouro Selic, reduzindo o custo por conclusão válida a cada iteração.
 
 ---
+## 4. Bootstrap Operacional: do Zero à Primeira Campanha
+
+A ordem de execução não é arbitrária: `research_campaigns.hypothesis_id` é `NOT NULL`, mas a hipótese só nasce no Estágio 02. A solução adotada é rodar o Estágio 02 **antes** de criar a campanha, e então pinar a campanha na hipótese já persistida.
+
+```text
+init-db → calibrate --register → discover-hypotheses → create-campaign → run-campaign
+```
+
+1. **`calibrate --register`** executa a suíte Spike-and-Recovery e grava `calibration_registry(calibration_hash, overall_passed, report)`. Sem esse registro, o Estágio 05 falha fechado.
+2. **`discover-hypotheses`** roda `Stage01EconomicIntelligence` → `Stage02HypothesisFactory.run_and_persist`, que grava as hipóteses ranqueadas por EVOI em `hypotheses` (`hypothesis_code`, `mechanism_family`, `economic_rationale`, `falsification_criterion`, `evoi_priority_score`).
+3. **`create-campaign --hypothesis-code ...`** resolve o `hypothesis_id` pelo código e insere a linha em `research_campaigns` em `02_HYPOTHESIS_FORMULATED`, com `initial_capital_brl` (≥ 5000) e `allocated_compute_budget_sec` (> 0). Código inexistente levanta `KeyError` — não há campanha órfã.
+4. **`run-campaign`** retoma a campanha pelo UUID e executa os estágios a partir do estado atual. `run-queue` percorre `list_runnable_campaigns(limit)`, que exclui estados terminais, para retomar várias campanhas em sequência.
+
+### A. Registro de calibração (migração `0002_calibration_registry`)
+
+```sql
+CREATE TABLE calibration_registry (
+    calibration_hash CHAR(64) PRIMARY KEY,
+    overall_passed BOOLEAN NOT NULL,
+    report JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_calibration_passed ON calibration_registry(overall_passed);
+```
+
+O Estágio 05 não confia no `calibration_passed` do YAML quando há repositório: ele chama `is_calibration_passed(calibration_hash)` e, se o hash não existir, trata como **não aprovado** (fail-closed). O campo `calibration_passed` do arquivo de campanha é apenas o fallback usado em execução sem banco.
+
+### B. Snapshot PIT (`pit_dataset_snapshots`)
+
+`PostgresGovernanceRepository._persist_stage_artifacts` grava o snapshot quando a campanha entra em `05_PIT_DATA_LOCKED` ou `07_REJECTED_DATA_INADMISSIBLE`, com *upsert* por `parquet_merkle_root` (o Merkle root é único). Em seguida atualiza `research_campaigns.snapshot_id`, fechando o vínculo entre a campanha e o conjunto exato de partições Parquet que a alimentou. Como o root é determinístico, reprocessar o mesmo painel não duplica snapshots.

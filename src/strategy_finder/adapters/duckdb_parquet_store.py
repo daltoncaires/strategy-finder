@@ -1,8 +1,8 @@
 """DuckDB + Parquet Point-in-Time lakehouse adapter.
 
 Resolves a survival-bias-free rolling universe and builds a PiT-aligned panel
-via ASOF joins across klines, mark/index klines, book ticker, funding and
-open-interest metrics.
+via ASOF joins across klines, mark/index klines, book ticker, funding, open
+interest, index price and (optional) liquidation archives.
 """
 
 from __future__ import annotations
@@ -15,6 +15,14 @@ import duckdb
 import polars as pl
 
 US_PER_DAY = 86_400 * 1_000_000
+
+_BAR_US = {
+    "1m": 60_000_000,
+    "5m": 300_000_000,
+    "15m": 900_000_000,
+    "1h": 3_600_000_000,
+    "4h": 14_400_000_000,
+}
 
 
 @dataclass(frozen=True)
@@ -36,20 +44,27 @@ class DuckDBParquetLakehouse:
         lakehouse_root: Path,
         memory_limit: str = "4GB",
         threads: int = 4,
+        preserve_insertion_order: bool = False,
     ) -> None:
         self._root = lakehouse_root.resolve()
         self._base = self._root / "curated_pit" / "exchange=binance_usdm"
         self._memory_limit = memory_limit
         self._threads = threads
+        self._preserve_insertion_order = preserve_insertion_order
 
     def _connect(self) -> duckdb.DuckDBPyConnection:
         con = duckdb.connect(database=":memory:")
         con.execute(f"SET memory_limit = '{self._memory_limit}';")
         con.execute(f"SET threads = {self._threads};")
+        preserve = str(self._preserve_insertion_order).lower()
+        con.execute(f"SET preserve_insertion_order = {preserve};")
         return con
 
     def _glob(self, dataset: str) -> str:
         return str(self._base / f"dataset={dataset}" / "**" / "*.parquet")
+
+    def _has_dataset(self, dataset: str) -> bool:
+        return any((self._base / f"dataset={dataset}").glob("**/*.parquet"))
 
     def resolve_rolling_universe(
         self,
@@ -61,7 +76,22 @@ class DuckDBParquetLakehouse:
         thirty_days_us = 30 * US_PER_DAY
         min_age_us = spec.min_listing_age_days * US_PER_DAY
 
-        query = """
+        has_exchange_info = self._has_dataset("exchange_info")
+        listings_cte = ""
+        listings_join = ""
+        listing_age_expr = "($as_of_us - l.first_seen_us)"
+        if has_exchange_info:
+            listings_cte = """
+            , listings AS (
+                SELECT symbol, MAX(onboard_date_us) AS onboard_us
+                FROM read_parquet($exchange_info, hive_partitioning = true, union_by_name = true)
+                GROUP BY symbol
+            )
+            """
+            listings_join = "LEFT JOIN listings x ON a.symbol = x.symbol"
+            listing_age_expr = "($as_of_us - COALESCE(x.onboard_us, l.first_seen_us))"
+
+        query = f"""
         WITH listing_bounds AS (
             SELECT symbol, MIN(timestamp_us) AS first_seen_us
             FROM read_parquet($klines, hive_partitioning = true, union_by_name = true)
@@ -86,32 +116,34 @@ class DuckDBParquetLakehouse:
               AND available_at_us <= $as_of_us
             GROUP BY symbol
         )
+        {listings_cte}
         SELECT a.symbol
         FROM adv_stats a
         JOIN listing_bounds l ON a.symbol = l.symbol
         JOIN book_stats b ON a.symbol = b.symbol
-        WHERE ($as_of_us - l.first_seen_us) >= $min_age_us
+        {listings_join}
+        WHERE {listing_age_expr} >= $min_age_us
           AND a.adv_30d_usdt >= $min_adv
           AND b.med_spread_bps <= $max_spread
           AND b.med_depth_10bps >= $min_depth
         ORDER BY a.adv_30d_usdt DESC
         LIMIT $max_assets
         """
+        params: dict[str, object] = {
+            "klines": self._glob("klines_1m"),
+            "books": self._glob("book_ticker"),
+            "as_of_us": as_of_us,
+            "thirty_days_us": thirty_days_us,
+            "min_age_us": min_age_us,
+            "min_adv": spec.min_adv_30d_usdt,
+            "max_spread": spec.max_spread_bps,
+            "min_depth": spec.min_depth_10bps_usdt,
+            "max_assets": spec.max_assets,
+        }
+        if has_exchange_info:
+            params["exchange_info"] = self._glob("exchange_info")
         with self._connect() as con:
-            rows = con.execute(
-                query,
-                {
-                    "klines": self._glob("klines_1m"),
-                    "books": self._glob("book_ticker"),
-                    "as_of_us": as_of_us,
-                    "thirty_days_us": thirty_days_us,
-                    "min_age_us": min_age_us,
-                    "min_adv": spec.min_adv_30d_usdt,
-                    "max_spread": spec.max_spread_bps,
-                    "min_depth": spec.min_depth_10bps_usdt,
-                    "max_assets": spec.max_assets,
-                },
-            ).fetchall()
+            rows = con.execute(query, params).fetchall()
         return [str(r[0]) for r in rows]
 
     def load_point_in_time_panel(
@@ -129,48 +161,79 @@ class DuckDBParquetLakehouse:
         start_us = int(start_utc.timestamp() * 1_000_000)
         end_us = int(end_utc.timestamp() * 1_000_000)
         offset_us = decision_offset_ms * 1_000
-        bar_us = {
-            "1m": 60_000_000,
-            "5m": 300_000_000,
-            "15m": 900_000_000,
-            "1h": 3_600_000_000,
-            "4h": 14_400_000_000,
-        }[cadence]
+        bar_us = _BAR_US[cadence]
 
-        query = """
+        has_index = self._has_dataset("index_1m")
+        has_liquidations = self._has_dataset("liquidations")
+
+        klines_cte = self._klines_cte(cadence, bar_us)
+        marks_cte = self._marks_cte(cadence, bar_us)
+        index_cte = self._index_cte(cadence, bar_us) if has_index else ""
+        index_select = (
+            "COALESCE(i.index_price, m.mark_price) AS index_price, "
+            "COALESCE(i.index_high, m.mark_high) AS index_high, "
+            "COALESCE(i.index_low, m.mark_low) AS index_low"
+            if has_index
+            else "m.mark_price AS index_price, m.mark_high AS index_high, "
+            "m.mark_low AS index_low"
+        )
+        index_join = (
+            "ASOF LEFT JOIN idx i "
+            "ON k.symbol = i.symbol AND i.available_at_us <= k.decision_time_us"
+            if has_index
+            else ""
+        )
+        liq_cte = ""
+        liq_join = ""
+        liq_select = "0.0 AS liquidation_buy_usdt, 0.0 AS liquidation_sell_usdt"
+        if has_liquidations:
+            liq_cte = """
+            , liquidations AS (
+                SELECT symbol,
+                       ((timestamp_us // $bar_us) * $bar_us + $bar_us) AS bar_close_us,
+                       SUM(CASE WHEN upper(side) = 'BUY' THEN notional_usdt ELSE 0.0 END)
+                           AS liquidation_buy_usdt,
+                       SUM(CASE WHEN upper(side) = 'SELL' THEN notional_usdt ELSE 0.0 END)
+                           AS liquidation_sell_usdt
+                FROM read_parquet($liquidations, hive_partitioning = true, union_by_name = true)
+                WHERE timestamp_us BETWEEN ($start_us - $bar_us) AND $end_us
+                  AND symbol IN (SELECT symbol FROM symbols_filter)
+                GROUP BY symbol, bar_close_us
+            )
+            """
+            liq_join = (
+                "LEFT JOIN liquidations lq "
+                "ON lq.symbol = k.symbol AND lq.bar_close_us = k.bar_close_us"
+            )
+            liq_select = (
+                "COALESCE(lq.liquidation_buy_usdt, 0.0) AS liquidation_buy_usdt, "
+                "COALESCE(lq.liquidation_sell_usdt, 0.0) AS liquidation_sell_usdt"
+            )
+
+        query = f"""
         WITH symbols_filter AS (SELECT UNNEST($symbols) AS symbol),
-        klines AS (
-            SELECT
-                k.symbol,
-                k.timestamp_us,
-                k.available_at_us AS kline_avail_us,
-                (k.timestamp_us + $offset_us) AS decision_time_us,
-                k.open, k.high, k.low, k.close, k.volume, k.quote_volume
-            FROM read_parquet($klines, hive_partitioning = true, union_by_name = true) k
-            INNER JOIN symbols_filter s ON k.symbol = s.symbol
-            WHERE k.timestamp_us BETWEEN $start_us AND $end_us
-              AND k.available_at_us <= (k.timestamp_us + $offset_us)
-        ),
-        marks AS (
-            SELECT symbol, available_at_us, mark_price, mark_high, mark_low
-            FROM read_parquet($marks, hive_partitioning = true, union_by_name = true)
-            WHERE timestamp_us BETWEEN $start_us AND $end_us
-        ),
+        {klines_cte},
+        {marks_cte},
         books AS (
             SELECT symbol, available_at_us, best_bid, best_ask, depth_10bps_usdt
             FROM read_parquet($books, hive_partitioning = true, union_by_name = true)
             WHERE timestamp_us BETWEEN ($start_us - 60000000) AND ($end_us + $offset_us)
+              AND symbol IN (SELECT symbol FROM symbols_filter)
         ),
         fundings AS (
             SELECT symbol, available_at_us, funding_timestamp_us, last_funding_rate
             FROM read_parquet($funding, hive_partitioning = true, union_by_name = true)
             WHERE timestamp_us BETWEEN ($start_us - 28800000000) AND ($end_us + $offset_us)
+              AND symbol IN (SELECT symbol FROM symbols_filter)
         ),
         oi AS (
             SELECT symbol, available_at_us, open_interest_usdt
             FROM read_parquet($metrics, hive_partitioning = true, union_by_name = true)
             WHERE timestamp_us BETWEEN ($start_us - 3600000000) AND ($end_us + $offset_us)
+              AND symbol IN (SELECT symbol FROM symbols_filter)
         )
+        {index_cte}
+        {liq_cte}
         SELECT
             k.timestamp_us,
             k.decision_time_us,
@@ -186,6 +249,7 @@ class DuckDBParquetLakehouse:
             COALESCE(m.mark_price, k.close) AS mark_price,
             COALESCE(m.mark_high, k.high) AS mark_high,
             COALESCE(m.mark_low, k.low) AS mark_low,
+            {index_select},
             b.best_bid,
             b.best_ask,
             COALESCE(b.depth_10bps_usdt, 100000.0) AS depth_10bps_usdt,
@@ -194,7 +258,8 @@ class DuckDBParquetLakehouse:
                 f.funding_timestamp_us <= k.timestamp_us
                 AND f.funding_timestamp_us > (k.timestamp_us - $bar_us)
             ) AS is_funding_cut,
-            o.open_interest_usdt
+            o.open_interest_usdt,
+            {liq_select}
         FROM klines k
         ASOF LEFT JOIN marks m
             ON k.symbol = m.symbol AND m.available_at_us <= k.decision_time_us
@@ -204,25 +269,123 @@ class DuckDBParquetLakehouse:
             ON k.symbol = f.symbol AND f.available_at_us <= k.decision_time_us
         ASOF LEFT JOIN oi o
             ON k.symbol = o.symbol AND o.available_at_us <= k.decision_time_us
+        {index_join}
+        {liq_join}
+        WHERE k.kline_avail_us <= k.decision_time_us
         ORDER BY k.timestamp_us ASC, k.symbol ASC
         """
+        params: dict[str, object] = {
+            "symbols": symbols,
+            "books": self._glob("book_ticker"),
+            "funding": self._glob("funding"),
+            "metrics": self._glob("metrics"),
+            "start_us": start_us,
+            "end_us": end_us,
+            "offset_us": offset_us,
+            "bar_us": bar_us,
+        }
+        params.update(self._bars_params(bar_us))
+        if has_index:
+            params["index_1m"] = self._glob("index_1m")
+        if has_liquidations:
+            params["liquidations"] = self._glob("liquidations")
+
         with self._connect() as con:
-            relation = con.sql(
-                query,
-                params={
-                    "symbols": symbols,
-                    "klines": self._glob(f"klines_{cadence}"),
-                    "marks": self._glob(f"mark_index_{cadence}"),
-                    "books": self._glob("book_ticker"),
-                    "funding": self._glob("funding"),
-                    "metrics": self._glob("metrics"),
-                    "start_us": start_us,
-                    "end_us": end_us,
-                    "offset_us": offset_us,
-                    "bar_us": bar_us,
-                },
-            )
+            relation = con.sql(query, params=params)
             if relation is None:
                 raise RuntimeError("DuckDB did not return a relation for the PiT panel query")
             arrow = relation.to_arrow_table()
         return pl.from_arrow(arrow).lazy()  # type: ignore[union-attr]
+
+    def _bars_params(self, bar_us: int) -> dict[str, object]:
+        return {
+            "klines_1m": self._glob("klines_1m"),
+            "marks_1m": self._glob("mark_index_1m"),
+            "bar_us": bar_us,
+        }
+
+    def _klines_cte(self, cadence: str, bar_us: int) -> str:
+        if cadence == "1m":
+            return """
+            klines AS (
+                SELECT
+                    k.symbol,
+                    k.timestamp_us,
+                    k.available_at_us AS kline_avail_us,
+                    (k.timestamp_us + $offset_us) AS decision_time_us,
+                    ((k.timestamp_us // $bar_us) * $bar_us + $bar_us) AS bar_close_us,
+                    k.open, k.high, k.low, k.close, k.volume, k.quote_volume
+                FROM read_parquet($klines_1m, hive_partitioning = true, union_by_name = true) k
+                INNER JOIN symbols_filter s ON k.symbol = s.symbol
+                WHERE k.timestamp_us BETWEEN $start_us AND $end_us
+            )
+            """
+        return """
+        klines AS (
+            SELECT
+                k.symbol,
+                ((k.timestamp_us // $bar_us) * $bar_us + $bar_us) AS timestamp_us,
+                MAX(k.available_at_us) AS kline_avail_us,
+                (((k.timestamp_us // $bar_us) * $bar_us + $bar_us) + $offset_us)
+                    AS decision_time_us,
+                ((k.timestamp_us // $bar_us) * $bar_us + $bar_us) AS bar_close_us,
+                first(k.open ORDER BY k.timestamp_us) AS open,
+                MAX(k.high) AS high,
+                MIN(k.low) AS low,
+                last(k.close ORDER BY k.timestamp_us) AS close,
+                SUM(k.volume) AS volume,
+                SUM(k.quote_volume) AS quote_volume
+            FROM read_parquet($klines_1m, hive_partitioning = true, union_by_name = true) k
+            INNER JOIN symbols_filter s ON k.symbol = s.symbol
+            WHERE k.timestamp_us BETWEEN ($start_us - $bar_us) AND $end_us
+            GROUP BY k.symbol, ((k.timestamp_us // $bar_us) * $bar_us + $bar_us)
+        )
+        """
+
+    def _marks_cte(self, cadence: str, bar_us: int) -> str:
+        if cadence == "1m":
+            return """
+            marks AS (
+                SELECT symbol, available_at_us, mark_price, mark_high, mark_low
+                FROM read_parquet($marks_1m, hive_partitioning = true, union_by_name = true)
+                WHERE timestamp_us BETWEEN $start_us AND $end_us
+                  AND symbol IN (SELECT symbol FROM symbols_filter)
+            )
+            """
+        return """
+        marks AS (
+            SELECT symbol,
+                   MAX(available_at_us) AS available_at_us,
+                   last(mark_price ORDER BY timestamp_us) AS mark_price,
+                   MAX(mark_high) AS mark_high,
+                   MIN(mark_low) AS mark_low
+            FROM read_parquet($marks_1m, hive_partitioning = true, union_by_name = true)
+            WHERE timestamp_us BETWEEN ($start_us - $bar_us) AND $end_us
+              AND symbol IN (SELECT symbol FROM symbols_filter)
+            GROUP BY symbol, ((timestamp_us // $bar_us) * $bar_us + $bar_us)
+        )
+        """
+
+    def _index_cte(self, cadence: str, bar_us: int) -> str:
+        if cadence == "1m":
+            return """
+            , idx AS (
+                SELECT symbol, available_at_us, index_price, index_high, index_low
+                FROM read_parquet($index_1m, hive_partitioning = true, union_by_name = true)
+                WHERE timestamp_us BETWEEN $start_us AND $end_us
+                  AND symbol IN (SELECT symbol FROM symbols_filter)
+            )
+            """
+        return """
+        , idx AS (
+            SELECT symbol,
+                   MAX(available_at_us) AS available_at_us,
+                   last(index_price ORDER BY timestamp_us) AS index_price,
+                   MAX(index_high) AS index_high,
+                   MIN(index_low) AS index_low
+            FROM read_parquet($index_1m, hive_partitioning = true, union_by_name = true)
+            WHERE timestamp_us BETWEEN ($start_us - $bar_us) AND $end_us
+              AND symbol IN (SELECT symbol FROM symbols_filter)
+            GROUP BY symbol, ((timestamp_us // $bar_us) * $bar_us + $bar_us)
+        )
+        """

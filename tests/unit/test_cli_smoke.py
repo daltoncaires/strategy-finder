@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from typer.testing import CliRunner
@@ -50,9 +50,16 @@ def test_init_db_invokes_alembic(monkeypatch: pytest.MonkeyPatch) -> None:
 class _FakeETL:
     last: dict[str, object] = {}
 
-    def __init__(self, lakehouse: Path, l2_depth_source: object = None) -> None:
+    def __init__(
+        self,
+        lakehouse: Path,
+        l2_depth_source: object = None,
+        liquidation_source: object = None,
+        http_transport: object = None,
+    ) -> None:
         _FakeETL.last["lakehouse"] = lakehouse
         _FakeETL.last["l2"] = l2_depth_source
+        _FakeETL.last["liquidations"] = liquidation_source
 
     async def ingest_month(self, symbol: str, year: int, month: int) -> list[object]:
         _FakeETL.last["symbol"] = symbol
@@ -186,7 +193,8 @@ def test_run_campaign_emits_context_json(
     import strategy_finder.orchestration.pipeline as pipeline_mod
     import strategy_finder.orchestration.runner as runner_mod
 
-    monkeypatch.setattr(cli, "_build_deps", lambda config: object())
+    monkeypatch.setattr(cli, "_build_deps", lambda config, repo=None: object())
+    monkeypatch.setattr(cli, "load_campaign_config", lambda path: object())
     monkeypatch.setattr(cli, "_make_repo", lambda url: (object(), _FakeEngine()))
     monkeypatch.setattr(pipeline_mod, "build_stage_registry", lambda deps: {"x": deps})
     monkeypatch.setattr(runner_mod, "ScientificPipelineRunner", _FakeRunner)
@@ -403,14 +411,15 @@ def test_build_deps_prefers_http_literature_source(tmp_path: Path) -> None:
     assert isinstance(deps.literature_source, HttpJsonLiteratureCatalog)
 
 
-def test_build_deps_returns_provider_requires_parquet(tmp_path: Path) -> None:
+def test_build_deps_returns_provider_requires_variant_files(tmp_path: Path) -> None:
     config = _deps_config(tmp_path)
     config.pop("returns_parquet")
 
     deps = cli._build_deps(config)
+    ctx = SimpleNamespace(campaign_id=uuid4())
 
-    with pytest.raises(RuntimeError, match="returns_parquet"):
-        deps.stage08_returns_provider(None)
+    with pytest.raises(RuntimeError, match="Stage 07 returns not found"):
+        deps.stage08_returns_provider(ctx)
 
 
 def test_build_deps_returns_provider_reads_net_return(tmp_path: Path) -> None:
@@ -422,10 +431,39 @@ def test_build_deps_returns_provider_reads_net_return(tmp_path: Path) -> None:
     )
 
     deps = cli._build_deps(config)
-    array = deps.stage08_returns_provider(None)
+    bundle = deps.stage08_returns_provider(None)
 
-    assert array.shape == (3, 1)
-    assert array[0, 0] == pytest.approx(0.01)
+    assert bundle.matrix.shape == (3, 1)
+    assert bundle.best_variant_idx == 0
+    assert bundle.matrix[0, 0] == pytest.approx(0.01)
+
+
+def test_returns_provider_builds_matrix_and_skips_liquidated(tmp_path: Path) -> None:
+    import polars as pl
+
+    config = _deps_config(tmp_path)
+    config.pop("returns_parquet")
+    campaign_id = uuid4()
+    returns_dir = Path(config["returns_dir"])
+    returns_dir.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "net_return": [0.0, 0.05, 0.05, 0.05],
+            "liquidated": [False, False, False, False],
+        }
+    ).write_parquet(returns_dir / f"{campaign_id}_v000_returns.parquet")
+    pl.DataFrame(
+        {
+            "net_return": [0.0, -0.09, -0.09, -0.09],
+            "liquidated": [True, True, True, True],
+        }
+    ).write_parquet(returns_dir / f"{campaign_id}_v001_returns.parquet")
+
+    deps = cli._build_deps(config)
+    bundle = deps.stage08_returns_provider(SimpleNamespace(campaign_id=campaign_id))
+
+    assert bundle.matrix.shape == (4, 2)
+    assert bundle.best_variant_idx == 0
 
 
 def test_make_repo_builds_repository_and_engine() -> None:

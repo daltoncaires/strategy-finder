@@ -75,7 +75,7 @@ _UPGRADE_STATEMENTS: tuple[str, ...] = (
         campaign_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         hypothesis_id UUID NOT NULL REFERENCES hypotheses(hypothesis_id),
         snapshot_id UUID REFERENCES pit_dataset_snapshots(snapshot_id),
-        current_state campaign_state_enum NOT NULL DEFAULT '01_INTELLIGENCE_DRAFT',
+        current_state campaign_state_enum NOT NULL DEFAULT '02_HYPOTHESIS_FORMULATED',
         failure_taxonomy failure_taxonomy_enum NOT NULL DEFAULT 'NONE',
         initial_capital_brl NUMERIC(18, 2) NOT NULL DEFAULT 5000.00,
         allocated_compute_budget_sec DOUBLE PRECISION NOT NULL DEFAULT 3600.0,

@@ -227,12 +227,17 @@ class Stage06DeclarativeCompiler:
             "mark_price",
             "mark_high",
             "mark_low",
+            "index_price",
+            "index_high",
+            "index_low",
             "best_bid",
             "best_ask",
             "depth_10bps_usdt",
             "last_funding_rate",
             "is_funding_cut",
             "open_interest_usdt",
+            "liquidation_buy_usdt",
+            "liquidation_sell_usdt",
         }
     )
 

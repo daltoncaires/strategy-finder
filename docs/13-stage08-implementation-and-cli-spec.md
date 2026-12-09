@@ -17,10 +17,33 @@ O Gate 8.4 complementa os Gates 8.1 (DSR $\ge 0.95$), 8.2 (CPCV/PBO $\le 0.20$, 
 
 ## 3. CLI (`src/strategy_finder/orchestration/cli.py`)
 
-Interface `typer` para operação determinística:
-- `strategy-finder init-db`: Executa migrations Alembic até `head`.
-- `strategy-finder etl-binance`: Ingestão PiT de `klines_1m`, `funding`, `book_ticker` e `metrics`.
-- `strategy-finder etl-brl-macro`: Ingestão PiT de SGS 11, SGS 432 e Tesouro Selic.
-- `strategy-finder calibrate`: Executa a suíte Spike-and-Recovery e registra o `calibration_hash`.
+Interface `typer` para operação determinística. Todos os comandos aceitam `--log-level` e `--log-json` no nível raiz.
+
+Bootstrap:
+- `strategy-finder init-db`: Executa migrations Alembic até `head` (inclui `0002_calibration_registry`).
+- `strategy-finder calibrate --register`: Executa a suíte Spike-and-Recovery e grava `calibration_registry`.
+- `strategy-finder discover-hypotheses`: Roda Estágio 01 → Estágio 02 e persiste as hipóteses ranqueadas por EVOI.
+- `strategy-finder create-campaign --hypothesis-code`: Insere a campanha em `02_HYPOTHESIS_FORMULATED` pinada na hipótese existente.
 - `strategy-finder run-campaign`: Executa o `ScientificPipelineRunner` até estado terminal ou `10_ADMITTED_SHADOW`.
+- `strategy-finder run-queue`: Percorre `list_runnable_campaigns` por `--iterations`, retomando cada campanha não terminal.
+
+Dados:
+- `strategy-finder etl-binance`: Ingestão PiT de um símbolo-mês (`klines_1m`, `mark_index_1m`, `index_1m`, `funding`, `book_ticker`, `metrics`, liquidações opcionais).
+- `strategy-finder etl-binance-backfill`: Itera `--start/--end` (YYYY-MM) e `--symbols`/`--symbols-file`, com retry exponencial e `--skip-existing`.
+- `strategy-finder ingest-exchange-info`: Snapshot de `exchangeInfo` para `onboard_date_us`.
+- `strategy-finder etl-brl-macro`: Ingestão PiT de SGS 11, SGS 432 e Tesouro Selic.
+- `strategy-finder etl-fx`: Ingestão PTAX (BCB) e SOFR (FRED) para o duplo ledger.
+- `strategy-finder depth-coverage`: Relata `l2_share` de `depth_source`.
+
+Governança:
 - `strategy-finder ratify-prod`: Verifica assinatura SSH humana (`strategy-finder.prod-ratification.v1`) e promove `10_ADMITTED_SHADOW` $\to$ `10_ADMITTED_PRODUCTION`.
+
+## 4. Observabilidade
+
+`configure_logging(level, json_output)` configura `structlog` com `merge_contextvars`, nível, timestamp ISO UTC e renderer JSON ou console. O runner emite eventos estruturados por transição (`stage_transition_committed` com `campaign_id`, `stage`, `new_state`, `evidence_hash`, `elapsed_sec`), que funcionam como métricas de linha de base:
+
+- **Taxa de conclusão por estágio** — conte `stage_transition_committed` por `new_state`.
+- **Custo computacional** — soma de `elapsed_sec` por campanha; compare com `allocated_compute_budget_sec`.
+- **Falhas** — eventos `campaign_reached_terminal_state` com `state` terminal e `stage_execution_failed_closed` (nível `exception`).
+
+Com `--log-json`, o destino é o `stderr` do processo e o coletor (journald, Loki, CloudWatch) indexa os campos diretamente. Não há servidor Prometheus embutido: alertas devem ser derivados desses eventos no coletor. Para operação contínua, rode `run-queue` sob um supervisor (systemd `Restart=always`), pois o processo é o worker.

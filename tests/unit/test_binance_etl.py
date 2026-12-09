@@ -40,6 +40,8 @@ def _handler(request: httpx.Request) -> httpx.Response:
     url = str(request.url)
     if "/markPriceKlines/" in url:
         return httpx.Response(200, content=_zip_csv("mark.csv", KLINES_CSV))
+    if "/indexPriceKlines/" in url:
+        return httpx.Response(200, content=_zip_csv("index.csv", KLINES_CSV))
     if "/klines/" in url:
         return httpx.Response(200, content=_zip_csv("klines.csv", KLINES_CSV))
     if "/fundingRate/" in url:
@@ -60,7 +62,14 @@ async def test_ingest_month_writes_all_partitions(tmp_path: Path) -> None:
     records = await _etl(tmp_path).ingest_month(SYMBOL, YEAR, MONTH)
 
     datasets = [record.dataset for record in records]
-    assert datasets == ["klines_1m", "mark_index_1m", "funding", "book_ticker", "metrics"]
+    assert datasets == [
+        "klines_1m",
+        "mark_index_1m",
+        "index_1m",
+        "funding",
+        "book_ticker",
+        "metrics",
+    ]
     for record in records:
         assert Path(record.parquet_path).exists()
         assert record.row_count > 0

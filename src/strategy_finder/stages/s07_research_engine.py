@@ -373,6 +373,7 @@ class Stage07UniversalResearchEngine:
                 "timestamp_us": timestamps,
                 "equity_usdt": equity_curve,
                 "net_return": step_returns,
+                "liquidated": np.full(n_steps, liquidated, dtype=bool),
             }
         ).write_parquet(out_path, compression="zstd", compression_level=3)
 

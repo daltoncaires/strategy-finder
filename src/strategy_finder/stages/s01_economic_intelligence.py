@@ -21,8 +21,10 @@ class IntelligenceBrief:
     market_friction: str
     literature_ref: str
     falsification_criterion: str = ""
-    target_cadence: str = "5m"
+    target_cadence: str = "1m"
     expected_holding_bars: tuple[int, int] = (12, 36)
+    required_features: tuple[str, ...] = ("close",)
+    planned_variant_count_m: int = 1
 
     @property
     def family(self) -> MechanismFamily:
@@ -37,8 +39,10 @@ class LiteratureRecord:
     market_friction: str
     falsification_criterion: str
     literature_ref: str
-    target_cadence: str = "5m"
+    target_cadence: str = "1m"
     expected_holding_bars: tuple[int, int] = (12, 36)
+    required_features: tuple[str, ...] = ("close",)
+    planned_variant_count_m: int = 1
 
 
 class LiteratureSource:
@@ -65,6 +69,8 @@ class CuratedMechanismCatalog(LiteratureSource):
             ),
             literature_ref="BINANCE_USDM_FUNDING_RATE_SCHEDULE",
             expected_holding_bars=(8, 24),
+            required_features=("last_funding_rate", "mark_price"),
+            planned_variant_count_m=4,
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.LIQUIDATION_CASCADE,
@@ -74,6 +80,12 @@ class CuratedMechanismCatalog(LiteratureSource):
             ),
             literature_ref="BINANCE_USDM_LIQUIDATION_STREAM",
             expected_holding_bars=(2, 12),
+            required_features=(
+                "liquidation_buy_usdt",
+                "liquidation_sell_usdt",
+                "mark_price",
+            ),
+            planned_variant_count_m=4,
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.BASIS_CONVERGENCE,
@@ -83,6 +95,8 @@ class CuratedMechanismCatalog(LiteratureSource):
             ),
             literature_ref="BINANCE_USDM_MARK_PRICE_INDEX",
             expected_holding_bars=(24, 96),
+            required_features=("mark_price", "index_price"),
+            planned_variant_count_m=3,
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.OPEN_INTEREST_DIVERGENCE,
@@ -92,6 +106,8 @@ class CuratedMechanismCatalog(LiteratureSource):
             ),
             literature_ref="BINANCE_USDM_OPEN_INTEREST_METRICS",
             expected_holding_bars=(12, 48),
+            required_features=("open_interest_usdt", "close"),
+            planned_variant_count_m=3,
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.VOLATILITY_REGIME_SHIFT,
@@ -101,6 +117,8 @@ class CuratedMechanismCatalog(LiteratureSource):
             ),
             literature_ref="BINANCE_USDM_REALIZED_VOLATILITY",
             expected_holding_bars=(24, 72),
+            required_features=("close",),
+            planned_variant_count_m=3,
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.CROSS_SECTIONAL_MOMENTUM,
@@ -110,6 +128,8 @@ class CuratedMechanismCatalog(LiteratureSource):
             ),
             literature_ref="BINANCE_USDM_UNIVERSE_RETURNS",
             expected_holding_bars=(24, 96),
+            required_features=("close",),
+            planned_variant_count_m=4,
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.ORDERBOOK_IMBALANCE,
@@ -119,6 +139,8 @@ class CuratedMechanismCatalog(LiteratureSource):
             ),
             literature_ref="BINANCE_USDM_BOOK_TICKER",
             expected_holding_bars=(1, 6),
+            required_features=("best_bid", "best_ask"),
+            planned_variant_count_m=4,
         ),
     )
 
@@ -157,14 +179,28 @@ def _records_from_payload(payload: Any) -> list[LiteratureRecord]:
         lower, upper = int(holding[0]), int(holding[1])
         if lower < 1 or upper < lower:
             raise ValueError(f"Literature record {index} has invalid holding bounds.")
+        cadence = str(item.get("target_cadence", "1m"))
+        if cadence not in {"1m", "5m", "15m", "1h", "4h"}:
+            raise ValueError(f"Literature record {index} has invalid target_cadence.")
+        raw_features = item.get("required_features", ["close"])
+        if not isinstance(raw_features, (list, tuple)) or not raw_features:
+            raise ValueError(f"Literature record {index} has invalid required_features.")
+        features = tuple(str(feature).strip() for feature in raw_features if str(feature).strip())
+        if not features:
+            raise ValueError(f"Literature record {index} has empty required_features.")
+        variant_count = int(item.get("planned_variant_count_m", 1))
+        if variant_count < 1:
+            raise ValueError(f"Literature record {index} has invalid planned_variant_count_m.")
         records.append(
             LiteratureRecord(
                 mechanism_family=family,
                 market_friction=friction,
                 falsification_criterion=criterion,
                 literature_ref=reference,
-                target_cadence=str(item.get("target_cadence", "5m")),
+                target_cadence=cadence,
                 expected_holding_bars=(lower, upper),
+                required_features=features,
+                planned_variant_count_m=variant_count,
             )
         )
     return records
@@ -224,6 +260,8 @@ class Stage01EconomicIntelligence:
                 "falsification_criterion": brief.falsification_criterion,
                 "target_cadence": brief.target_cadence,
                 "expected_holding_bars": list(brief.expected_holding_bars),
+                "required_features": list(brief.required_features),
+                "planned_variant_count_m": brief.planned_variant_count_m,
             },
         )
 
@@ -245,6 +283,8 @@ class Stage01EconomicIntelligence:
                 falsification_criterion=record.falsification_criterion,
                 target_cadence=record.target_cadence,
                 expected_holding_bars=record.expected_holding_bars,
+                required_features=record.required_features,
+                planned_variant_count_m=record.planned_variant_count_m,
             )
             for record in catalog.fetch_records()
             if record.mechanism_family not in excluded

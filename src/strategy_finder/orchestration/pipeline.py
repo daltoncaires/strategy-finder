@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
+import dataclasses
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -13,10 +15,15 @@ from strategy_finder.domain.state_machine import (
     CampaignState,
     StageOutcome,
 )
+from strategy_finder.domain.taxonomy import MechanismFamily
 from strategy_finder.stages.s01_economic_intelligence import (
     IntelligenceBrief,
     LiteratureSource,
     Stage01EconomicIntelligence,
+)
+from strategy_finder.stages.s02_hypothesis_factory import (
+    CandidateHypothesisBlueprint,
+    Stage02HypothesisFactory,
 )
 from strategy_finder.stages.s03_feasibility import (
     FeasibilityInput,
@@ -35,17 +42,25 @@ from strategy_finder.stages.s10_decision_knowledge import Stage10DecisionKnowled
 
 
 @dataclass(frozen=True)
+class ReturnsBundle:
+    """Stage 07 variant returns plus the winning variant chosen from the audit log."""
+
+    matrix: np.ndarray
+    best_variant_idx: int
+
+
+@dataclass(frozen=True)
 class _CallableStage:
     """Adapter that turns a ``(ctx) -> StageOutcome`` callable into a stage executor."""
 
     name: str
-    fn: Callable[[CampaignContext], StageOutcome]
+    fn: Callable[[CampaignContext], StageOutcome | Awaitable[StageOutcome]]
 
     @property
     def stage_name(self) -> str:
         return self.name
 
-    def execute(self, ctx: CampaignContext) -> StageOutcome:
+    def execute(self, ctx: CampaignContext) -> StageOutcome | Awaitable[StageOutcome]:
         return self.fn(ctx)
 
 
@@ -64,6 +79,9 @@ class PipelineDependencies:
     stage10: Stage10DecisionKnowledge
     intelligence_brief: IntelligenceBrief | None = None
     literature_source: LiteratureSource | None = None
+    hypothesis_catalog: Any | None = None
+    discovery_limit: int = 3
+    calibration_lookup: Callable[[str], Awaitable[bool]] | None = None
     dataset_merkle_root: str | None = None
     dataset_paths: list[Path] | None = None
     min_required_bars: int | None = None
@@ -72,9 +90,45 @@ class PipelineDependencies:
     stage08_best_variant_idx: int = 0
     stage08_historical_trials: int = 0
     stage08_perturbed_oos_sharpe: float | None = None
-    stage08_returns_provider: Callable[[CampaignContext], np.ndarray] | None = field(
-        default=None
+    stage08_returns_provider: (
+        Callable[[CampaignContext], np.ndarray | ReturnsBundle] | None
+    ) = None
+    stage08_last_bundle: ReturnsBundle | None = None
+    derive_econ_from_sim: bool = True
+    macro_overrides: dict[str, float] | None = None
+
+
+def _brief_to_blueprint(brief: IntelligenceBrief) -> CandidateHypothesisBlueprint:
+    """Translate a Stage 01 intelligence brief into a Stage 02 blueprint."""
+    family = brief.mechanism_family
+    rationale = brief.market_friction.strip()
+    if len(rationale) < 80:
+        rationale = (
+            f"{rationale} Mechanism family {family} at {brief.target_cadence} over "
+            f"{brief.expected_holding_bars[0]}-{brief.expected_holding_bars[1]} bars "
+            "provides a falsifiable economic friction for systematic capture."
+        )
+    criterion = brief.falsification_criterion.strip()
+    if len(criterion) < 30:
+        criterion = (
+            f"{criterion} The edge must not survive out-of-sample after fees, funding "
+            "and slippage."
+        ).strip()
+    return CandidateHypothesisBlueprint(
+        code=f"{family}_{brief.target_cadence}".upper(),
+        mechanism_family=MechanismFamily(family),
+        economic_rationale=rationale,
+        falsification_criterion=criterion,
+        target_cadence=brief.target_cadence,
+        expected_holding_bars_min=brief.expected_holding_bars[0],
+        expected_holding_bars_max=brief.expected_holding_bars[1],
+        planned_variant_count_m=brief.planned_variant_count_m,
+        required_features=list(brief.required_features) or ["close"],
     )
+
+
+def _best_variant_from_bundle(bundle: ReturnsBundle) -> np.ndarray:
+    return bundle.matrix[:, bundle.best_variant_idx]
 
 
 def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, object]:
@@ -85,28 +139,74 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
     s05 = Stage05PitDataLock()
     s09 = Stage09EconomicQualification()
 
-    def _run_stage01(_ctx: CampaignContext) -> StageOutcome:
-        brief = deps.intelligence_brief
-        if brief is None:
-            discovered = s01.discover(deps.literature_source, limit=1)
-            if not discovered:
-                raise RuntimeError("Stage 01 literature catalog returned no candidate.")
-            brief = discovered[0]
-        return s01.execute(brief)
+    def _run_stage01(_ctx: CampaignContext) -> StageOutcome | Awaitable[StageOutcome]:
+        if deps.intelligence_brief is not None:
+            briefs = [deps.intelligence_brief]
+        else:
+            briefs = s01.discover(deps.literature_source, limit=deps.discovery_limit)
+        if not briefs:
+            raise RuntimeError("Stage 01 literature catalog returned no candidate.")
+        if deps.hypothesis_catalog is not None:
+            blueprints = [_brief_to_blueprint(brief) for brief in briefs]
+            factory = Stage02HypothesisFactory(catalog=deps.hypothesis_catalog)
+            return factory.run_and_persist(blueprints)
+        return s01.execute(briefs[0])
+
+    def _stage05_outcome(calibration_passed: bool) -> StageOutcome:
+        return s05.execute(
+            dataset_merkle_root=deps.dataset_merkle_root,
+            dataset_paths=deps.dataset_paths,
+            calibration_hash=deps.calibration_hash,
+            calibration_passed=calibration_passed,
+        )
+
+    def _run_stage05(_ctx: CampaignContext) -> StageOutcome | Awaitable[StageOutcome]:
+        if deps.calibration_lookup is None:
+            return _stage05_outcome(deps.calibration_passed)
+
+        async def _checked() -> StageOutcome:
+            passed = await deps.calibration_lookup(deps.calibration_hash)  # type: ignore[misc]
+            return _stage05_outcome(passed)
+
+        return _checked()
 
     def _run_stage08(ctx: CampaignContext) -> StageOutcome:
         if deps.stage08_returns_provider is not None:
-            returns = deps.stage08_returns_provider(ctx)
+            result = deps.stage08_returns_provider(ctx)
         elif deps.stage08_variant_returns is not None:
-            returns = deps.stage08_variant_returns
+            result = deps.stage08_variant_returns
         else:
             raise RuntimeError("Stage 08 requires a returns matrix provider.")
+
+        if isinstance(result, ReturnsBundle):
+            deps.stage08_last_bundle = result
+            matrix, best_idx = result.matrix, result.best_variant_idx
+        else:
+            matrix, best_idx = result, deps.stage08_best_variant_idx
         return deps.stage08_validator.evaluate(
-            returns,
-            best_variant_idx=deps.stage08_best_variant_idx,
+            matrix,
+            best_variant_idx=best_idx,
             historical_independent_trials=deps.stage08_historical_trials,
             perturbed_oos_sharpe=deps.stage08_perturbed_oos_sharpe,
         )
+
+    def _run_stage09(_ctx: CampaignContext) -> StageOutcome:
+        inputs = deps.econ_inputs
+        bundle = deps.stage08_last_bundle
+        if deps.derive_econ_from_sim and bundle is not None:
+            series = _best_variant_from_bundle(bundle)
+            equity = np.cumprod(1.0 + series)
+            peak = np.maximum.accumulate(equity)
+            drawdown = float(np.max(1.0 - equity / np.maximum(peak, 1e-12)))
+            total_return = float(equity[-1] - 1.0) if equity.size else 0.0
+            overrides: dict[str, float] = {
+                "strategy_return_usdt": total_return,
+                "max_drawdown_oos": drawdown,
+            }
+            if deps.macro_overrides:
+                overrides.update(deps.macro_overrides)
+            inputs = dataclasses.replace(inputs, **overrides)
+        return s09.evaluate(inputs)
 
     return {
         CampaignState.INTELLIGENCE_DRAFT: _CallableStage(
@@ -122,17 +222,15 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
             lambda ctx: s04.execute(
                 planned_bars=deps.planned_bars,
                 min_required_bars=deps.min_required_bars,
-                allocated_compute_budget_sec=deps.allocated_compute_budget_sec,
+                allocated_compute_budget_sec=(
+                    getattr(ctx, "allocated_compute_budget_sec", 0.0)
+                    or deps.allocated_compute_budget_sec
+                ),
             ),
         ),
         CampaignState.CAMPAIGN_DESIGNED: _CallableStage(
             "stage_05_pit_data_lock",
-            lambda ctx: s05.execute(
-                dataset_merkle_root=deps.dataset_merkle_root,
-                dataset_paths=deps.dataset_paths,
-                calibration_hash=deps.calibration_hash,
-                calibration_passed=deps.calibration_passed,
-            ),
+            _run_stage05,
         ),
         CampaignState.PIT_DATA_LOCKED: deps.compiler,
         CampaignState.COMPILED_DAG: deps.engine,
@@ -141,7 +239,7 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
         ),
         CampaignState.STATISTICALLY_VALIDATED: _CallableStage(
             "stage_09_economic_qualification",
-            lambda ctx: s09.evaluate(deps.econ_inputs),
+            _run_stage09,
         ),
         CampaignState.ECONOMICALLY_QUALIFIED: deps.stage10,
     }

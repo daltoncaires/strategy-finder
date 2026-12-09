@@ -1,0 +1,106 @@
+# Reference StrategyManifest v1 artifact emitted by Stage 10.
+# `StaticManifestBuilder` substitutes {{campaign_id}} with the running campaign.
+# The contract is documented in docs/02-strategy-manifest-v1-contract.md.
+schema_version: "strategy_manifest.v1"
+
+metadata:
+  artifact_id: "art_example_funding_imbalance_001"
+  hypothesis_id: "FUNDING_IMBALANCE_5M"
+  campaign_id: "{{campaign_id}}"
+  lifecycle_state: "SHADOW_INCUBATION"
+  created_at_utc: "2026-12-08T00:00:00Z"
+  validation_proofs:
+    oos_sharpe: 0.0
+    deflated_sharpe_ratio: 0.0
+    pbo_probability: 1.0
+    delta_r_brl_annualized: 0.0
+    max_drawdown_oos: 0.0
+    dataset_merkle_root: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  signature:
+    algorithm: "ssh-ed25519"
+    signer: "strategy-finder-compiler@local"
+    payload_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    sig_blob: ""
+
+universe_and_clock:
+  exchange: "BINANCE_USDM"
+  margin_asset: "USDT"
+  base_cadence: "5m"
+  decision_offset_ms: 150
+  max_data_staleness_ms: 1200
+  universe_selector:
+    mode: "ROLLING_FILTER"
+    rebalance_cadence: "30d"
+    constraints:
+      min_adv_30d_usdt: 150000000
+      max_spread_bps: 2.0
+      min_depth_10bps_usdt: 100000
+      min_listing_age_days: 180
+      max_assets: 25
+
+feature_dag:
+  warmup_bars: 288
+  nodes:
+    - id: "ret_1b"
+      op: "LOG_RETURN"
+      inputs: ["close"]
+      params: { lag: 1 }
+      dtype: "float32"
+    - id: "funding_zscore"
+      op: "ROLLING_ZSCORE"
+      inputs: ["last_funding_rate"]
+      params: { window: 90 }
+      dtype: "float32"
+    - id: "spread_bps"
+      op: "BOOK_SPREAD_BPS"
+      inputs: ["best_bid", "best_ask"]
+      params: {}
+      dtype: "float32"
+
+signal_and_sizing:
+  entry:
+    long_expr: "funding_zscore < -2.2 AND spread_bps <= 1.8"
+    short_expr: "funding_zscore > 2.2 AND spread_bps <= 1.8"
+  exit:
+    long_exit_expr: "funding_zscore >= -0.3 OR holding_bars >= 36"
+    short_exit_expr: "funding_zscore <= 0.3 OR holding_bars >= 36"
+  sizing:
+    method: "INVERSE_VOLATILITY_TARGET"
+    target_annual_vol: 0.12
+    vol_input_node: "ret_1b"
+    max_weight_per_asset: 0.15
+    max_gross_leverage: 2.0
+    min_notional_buffer_mult: 1.25
+
+execution_policy:
+  order_style: "ADAPTIVE_MAKER_FIRST"
+  maker_offset_bps: 0.5
+  maker_timeout_ms: 4000
+  fallback_action: "IOC_LIMIT"
+  max_slippage_bps: 4.0
+  max_book_participation: 0.05
+  reduce_only_on_exit: true
+
+risk_and_killswitch:
+  hard_limits:
+    stop_loss_atr_mult: 3.0
+    max_strategy_drawdown_pct: 0.085
+    max_daily_loss_pct: 0.025
+    max_concurrent_positions: 8
+  statistical_drift_monitors:
+    - metric: "SLIPPAGE_DELTA_BPS"
+      method: "EWMA_THRESHOLD"
+      expected_mean: 0.8
+      halt_above: 2.5
+      window_trades: 30
+  on_trigger_action: "FLATTEN_AND_LOCK_ARTIFACT"
+
+parity_verification:
+  tolerance_atol: 1.0e-6
+  test_cases:
+    - timestamp_utc: "2026-10-15T08:00:00Z"
+      symbol: "BTCUSDT"
+      expected_nodes:
+        funding_zscore: -2.418902
+      expected_signal: "LONG"
+      expected_target_weight: 0.114200

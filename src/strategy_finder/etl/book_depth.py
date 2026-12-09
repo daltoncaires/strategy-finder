@@ -148,3 +148,27 @@ def enrich_book_ticker_depth(
         .otherwise(pl.lit("L1_PROXY"))
         .alias("depth_source"),
     ).drop("l1_depth_usdt")
+
+
+def depth_coverage(lakehouse_root: Path | str) -> dict[str, float | int]:
+    """Summarise how much of the ingested bookTicker data carries real L2 depth."""
+    base = (
+        Path(lakehouse_root)
+        / "curated_pit"
+        / "exchange=binance_usdm"
+        / "dataset=book_ticker"
+    )
+    files = sorted(base.glob("**/*.parquet"))
+    if not files:
+        return {"rows": 0, "l2_rows": 0, "l1_rows": 0, "l2_share": 0.0}
+    frame = pl.scan_parquet([str(path) for path in files]).select("depth_source").collect()
+    counts = dict(frame.group_by("depth_source").len().iter_rows())
+    l2_rows = int(counts.get("L2_10BPS", 0))
+    l1_rows = int(counts.get("L1_PROXY", 0))
+    rows = l2_rows + l1_rows
+    return {
+        "rows": rows,
+        "l2_rows": l2_rows,
+        "l1_rows": l1_rows,
+        "l2_share": round(l2_rows / rows, 6) if rows else 0.0,
+    }

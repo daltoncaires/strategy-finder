@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import zipfile
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
@@ -13,6 +14,7 @@ import structlog
 
 from strategy_finder.etl.book_depth import L2DepthSource, enrich_book_ticker_depth
 from strategy_finder.etl.lakehouse_writer import AtomicParquetWriter
+from strategy_finder.etl.liquidations import LiquidationSource
 
 logger = structlog.get_logger(__name__)
 
@@ -34,6 +36,7 @@ class BinanceUsdmVisionETL:
     """Downloads Binance Vision monthly archives and writes PiT Parquet partitions."""
 
     BASE_VISION_URL = "https://data.binance.vision/data/futures/um/monthly"
+    BASE_FAPI_URL = "https://fapi.binance.com"
 
     def __init__(
         self,
@@ -41,11 +44,13 @@ class BinanceUsdmVisionETL:
         http_timeout_sec: float = 60.0,
         l2_depth_source: L2DepthSource | None = None,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        liquidation_source: LiquidationSource | None = None,
     ) -> None:
         self.root = lakehouse_root / "curated_pit" / "exchange=binance_usdm"
         self._timeout = http_timeout_sec
         self._l2_depth_source = l2_depth_source
         self._transport = http_transport
+        self._liquidation_source = liquidation_source
 
     def _partition_path(self, dataset: str, symbol: str, year: int, month: int) -> Path:
         return (
@@ -61,13 +66,18 @@ class BinanceUsdmVisionETL:
         self, symbol: str, year: int, month: int
     ) -> list[PartitionManifestRecord]:
         """Ingest every dataset required by the PiT panel for one symbol-month."""
-        return [
+        records = [
             await self.ingest_monthly_klines(symbol, year, month, is_mark_price=False),
             await self.ingest_monthly_klines(symbol, year, month, is_mark_price=True),
+            await self.ingest_monthly_index_klines(symbol, year, month),
             await self.ingest_monthly_funding(symbol, year, month),
             await self.ingest_monthly_book_ticker(symbol, year, month),
             await self.ingest_monthly_metrics(symbol, year, month),
         ]
+        liquidations = await self.ingest_monthly_liquidations(symbol, year, month)
+        if liquidations is not None:
+            records.append(liquidations)
+        return records
 
     async def ingest_monthly_klines(
         self,
@@ -138,6 +148,50 @@ class BinanceUsdmVisionETL:
             )
 
         return self._persist(normalized, dataset, symbol, year, month)
+
+    async def ingest_monthly_index_klines(
+        self, symbol: str, year: int, month: int
+    ) -> PartitionManifestRecord:
+        """Ingest index-price klines (basis = mark / index - 1)."""
+        ym = f"{year:04d}-{month:02d}"
+        url = f"{self.BASE_VISION_URL}/indexPriceKlines/{symbol}/1m/{symbol}-1m-{ym}.zip"
+        raw_csv = await self._download_and_extract_csv(url)
+        has_header = "open_time" in raw_csv.split(b"\n", 1)[0].decode("utf-8", "ignore")
+        df = pl.read_csv(
+            io.BytesIO(raw_csv),
+            has_header=has_header,
+            new_columns=[
+                "open_time_ms",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "close_time_ms",
+                "quote_volume",
+                "trade_count",
+                "taker_buy_base_vol",
+                "taker_buy_quote_vol",
+                "ignore",
+            ],
+            schema_overrides={
+                "open_time_ms": pl.Int64,
+                "close_time_ms": pl.Int64,
+                "open": pl.Float64,
+                "high": pl.Float64,
+                "low": pl.Float64,
+                "close": pl.Float64,
+            },
+        )
+        normalized = df.select(
+            (pl.col("close_time_ms") * 1_000).alias("timestamp_us"),
+            (pl.col("close_time_ms") * 1_000 + 50_000).alias("available_at_us"),
+            pl.lit(symbol).alias("symbol"),
+            pl.col("close").alias("index_price"),
+            pl.col("high").alias("index_high"),
+            pl.col("low").alias("index_low"),
+        )
+        return self._persist(normalized, "index_1m", symbol, year, month)
 
     async def ingest_monthly_funding(
         self, symbol: str, year: int, month: int
@@ -236,6 +290,57 @@ class BinanceUsdmVisionETL:
         )
         return self._persist(normalized, "metrics", symbol, year, month)
 
+    async def ingest_monthly_liquidations(
+        self, symbol: str, year: int, month: int
+    ) -> PartitionManifestRecord | None:
+        """Ingest liquidations from an external archive (Vision has no history)."""
+        if self._liquidation_source is None:
+            return None
+        frame = self._liquidation_source.load_liquidations(symbol, year, month)
+        if frame is None or frame.is_empty():
+            return None
+        normalized = frame.select(
+            pl.col("timestamp_us").cast(pl.Int64),
+            (pl.col("timestamp_us").cast(pl.Int64) + 50_000).alias("available_at_us"),
+            pl.lit(symbol).alias("symbol"),
+            pl.col("side").cast(pl.Utf8).str.to_uppercase(),
+            pl.col("price").cast(pl.Float64),
+            pl.col("qty").cast(pl.Float64),
+        ).with_columns((pl.col("price") * pl.col("qty")).alias("notional_usdt"))
+        return self._persist(normalized, "liquidations", symbol, year, month)
+
+    async def ingest_exchange_info(self, as_of: date | None = None) -> dict[str, object]:
+        """Snapshot symbol onboarding dates and contract status from ``exchangeInfo``."""
+        payload = await self._download_json(f"{self.BASE_FAPI_URL}/fapi/v1/exchangeInfo")
+        symbols = payload.get("symbols", []) if isinstance(payload, dict) else []
+        if not symbols:
+            raise RuntimeError("exchangeInfo returned no symbols")
+        snapshot_date = as_of or datetime.now(UTC).date()
+        ingested_us = int(datetime.now(UTC).timestamp() * 1_000_000)
+        frame = pl.DataFrame(
+            {
+                "symbol": [str(s.get("symbol", "")) for s in symbols],
+                "onboard_date_us": [int(s.get("onboardDate", 0)) * 1_000 for s in symbols],
+                "status": [str(s.get("status", "")) for s in symbols],
+                "contract_type": [str(s.get("contractType", "")) for s in symbols],
+                "quote_asset": [str(s.get("quoteAsset", "")) for s in symbols],
+                "ingested_at_us": [ingested_us] * len(symbols),
+            }
+        )
+        target = (
+            self.root
+            / "dataset=exchange_info"
+            / f"snapshot_date={snapshot_date.isoformat()}"
+            / "exchange_info.parquet"
+        )
+        sha256 = AtomicParquetWriter.write_sorted(frame, target, sort_col="symbol")
+        return {
+            "dataset": "exchange_info",
+            "snapshot_date": snapshot_date.isoformat(),
+            "row_count": frame.height,
+            "sha256": sha256,
+        }
+
     def _persist(
         self,
         df: pl.DataFrame,
@@ -277,3 +382,13 @@ class BinanceUsdmVisionETL:
             if not csv_names:
                 raise RuntimeError(f"ZIP archive has no CSV: {url}")
             return zf.read(csv_names[0])
+
+    async def _download_json(self, url: str) -> object:
+        async with httpx.AsyncClient(
+            timeout=self._timeout,
+            follow_redirects=True,
+            transport=self._transport,
+        ) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            return resp.json()

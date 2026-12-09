@@ -178,3 +178,81 @@ def test_stage09_lambda_qualifies_economically() -> None:
     registry = build_stage_registry(_deps())
     outcome = registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
     assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
+
+
+class _FakeCatalog:
+    def __init__(self) -> None:
+        self.records: list[dict[str, object]] = []
+
+    async def fetch_all_priors(self) -> dict[str, object]:
+        return {}
+
+    async def fetch_existing_signatures(self) -> list[dict[str, object]]:
+        return []
+
+    async def register_ranked_hypotheses(self, records: list[dict[str, object]]) -> int:
+        self.records = records
+        return len(records)
+
+
+async def test_stage01_runs_stage02_when_catalog_is_wired(tmp_path: Path) -> None:
+    catalog_path = tmp_path / "literature.json"
+    catalog_path.write_text(
+        json.dumps(
+            {
+                "records": [
+                    {
+                        "mechanism_family": "LIQUIDATION_CASCADE",
+                        "market_friction": "Forced liquidations create order-flow imbalance.",
+                        "falsification_criterion": "Liquidation bursts must not revert.",
+                        "literature_ref": "TEST_LIQ",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    catalog = _FakeCatalog()
+    deps = _deps(
+        intelligence_brief=None,
+        literature_source=JsonLiteratureCatalog(catalog_path),
+        hypothesis_catalog=catalog,
+    )
+    outcome = await build_stage_registry(deps)[CampaignState.INTELLIGENCE_DRAFT].execute(_CTX)
+    assert outcome.next_state == CampaignState.HYPOTHESIS_FORMULATED
+    assert outcome.evidence_payload["hypotheses_persisted"] == 1
+    assert catalog.records[0]["code"] == "LIQUIDATION_CASCADE_1M"
+    assert catalog.records[0]["mechanism_family"] == "LIQUIDATION_CASCADE"
+
+
+async def test_stage05_fails_closed_when_calibration_not_registered() -> None:
+    async def _lookup(_hash: str) -> bool:
+        return False
+
+    deps = _deps(dataset_merkle_root="a" * 64, calibration_lookup=_lookup)
+    outcome = await build_stage_registry(deps)[CampaignState.CAMPAIGN_DESIGNED].execute(_CTX)
+    assert outcome.next_state == CampaignState.REJECTED_DATA_INADMISSIBLE
+    assert outcome.failure_taxonomy == "PIT_DATA_UNAVAILABLE"
+
+
+async def test_stage08_bundle_selects_best_variant_and_stage09_derives_returns() -> None:
+    import dataclasses
+
+    from strategy_finder.orchestration.pipeline import ReturnsBundle
+
+    matrix = np.full((400, 2), 0.001)
+    matrix[:, 0] = -0.001
+    bundle = ReturnsBundle(matrix=matrix, best_variant_idx=1)
+    econ = dataclasses.replace(_econ(), strategy_return_usdt=-0.9, max_drawdown_oos=0.5)
+    deps = _deps(
+        stage08_returns_provider=lambda _ctx: bundle,
+        econ_inputs=econ,
+    )
+    registry = build_stage_registry(deps)
+
+    registry[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
+    assert deps.stage08_last_bundle is bundle
+
+    outcome = registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
+    assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
+    assert outcome.evidence_payload["max_drawdown_oos"] == pytest.approx(0.0)

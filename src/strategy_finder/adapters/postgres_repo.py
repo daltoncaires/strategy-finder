@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from strategy_finder.domain.state_machine import (
+    TERMINAL_STATES,
     CampaignContext,
     CampaignState,
     StageOutcome,
@@ -316,6 +317,35 @@ class PostgresGovernanceRepository:
                     },
                 )
 
+        if state in (CampaignState.PIT_DATA_LOCKED, CampaignState.REJECTED_DATA_INADMISSIBLE):
+            merkle_root = ev.get("dataset_merkle_root")
+            calibration_hash = ev.get("calibration_hash")
+            if merkle_root and calibration_hash:
+                await session.execute(
+                    text(
+                        "INSERT INTO pit_dataset_snapshots "
+                        "(dataset_merkle_root, calibration_hash, calibration_passed) "
+                        "VALUES (:root, :calib, :passed) "
+                        "ON CONFLICT (dataset_merkle_root) DO UPDATE SET "
+                        "calibration_hash = EXCLUDED.calibration_hash, "
+                        "calibration_passed = EXCLUDED.calibration_passed"
+                    ),
+                    {
+                        "root": str(merkle_root),
+                        "calib": str(calibration_hash),
+                        "passed": state == CampaignState.PIT_DATA_LOCKED,
+                    },
+                )
+                await session.execute(
+                    text(
+                        "UPDATE research_campaigns SET snapshot_id = ("
+                        "SELECT snapshot_id FROM pit_dataset_snapshots "
+                        "WHERE dataset_merkle_root = :root"
+                        ") WHERE campaign_id = :cid"
+                    ),
+                    {"root": str(merkle_root), "cid": campaign_id},
+                )
+
     async def update_evoi_from_campaign(
         self,
         campaign_id: UUID,
@@ -557,3 +587,132 @@ class PostgresGovernanceRepository:
                     "meta": json.dumps({"reason": reason, "telemetry": telemetry}, default=str),
                 },
             )
+
+    async def create_campaign(
+        self,
+        hypothesis_code: str,
+        initial_capital_brl: float = 5000.0,
+        allocated_compute_budget_sec: float = 3600.0,
+    ) -> UUID:
+        """Create a campaign pinned to an existing hypothesis code."""
+        async with self._session_factory() as session, session.begin():
+            hypothesis_id = (
+                await session.execute(
+                    text("SELECT hypothesis_id FROM hypotheses WHERE code = :code"),
+                    {"code": hypothesis_code},
+                )
+            ).scalar_one_or_none()
+            if hypothesis_id is None:
+                raise KeyError(f"Hypothesis not found: {hypothesis_code}")
+            return (
+                await session.execute(
+                    text(
+                        "INSERT INTO research_campaigns "
+                        "(hypothesis_id, current_state, initial_capital_brl, "
+                        "allocated_compute_budget_sec) "
+                        "VALUES (:hid, '02_HYPOTHESIS_FORMULATED', :cap, :budget) "
+                        "RETURNING campaign_id"
+                    ),
+                    {
+                        "hid": hypothesis_id,
+                        "cap": initial_capital_brl,
+                        "budget": allocated_compute_budget_sec,
+                    },
+                )
+            ).scalar_one()
+
+    async def register_calibration(
+        self,
+        calibration_hash: str,
+        overall_passed: bool,
+        report: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist a Spike-and-Recovery calibration outcome for the Stage 05 gate."""
+        async with self._session_factory() as session, session.begin():
+            await session.execute(
+                text(
+                    "INSERT INTO calibration_registry "
+                    "(calibration_hash, overall_passed, report) "
+                    "VALUES (:h, :passed, CAST(:report AS jsonb)) "
+                    "ON CONFLICT (calibration_hash) DO UPDATE SET "
+                    "overall_passed = EXCLUDED.overall_passed, report = EXCLUDED.report"
+                ),
+                {
+                    "h": calibration_hash,
+                    "passed": overall_passed,
+                    "report": json.dumps(report or {}, default=str),
+                },
+            )
+
+    async def is_calibration_passed(self, calibration_hash: str) -> bool:
+        """Fail closed: unknown calibration hashes are treated as not passed."""
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT overall_passed FROM calibration_registry "
+                        "WHERE calibration_hash = :h"
+                    ),
+                    {"h": calibration_hash},
+                )
+            ).first()
+        return bool(row[0]) if row is not None else False
+
+    async def register_pit_snapshot(
+        self,
+        dataset_merkle_root: str,
+        calibration_hash: str,
+        calibration_passed: bool,
+    ) -> UUID:
+        """Upsert the PiT dataset lineage row and return its snapshot id."""
+        async with self._session_factory() as session, session.begin():
+            return (
+                await session.execute(
+                    text(
+                        "INSERT INTO pit_dataset_snapshots "
+                        "(dataset_merkle_root, calibration_hash, calibration_passed) "
+                        "VALUES (:root, :calib, :passed) "
+                        "ON CONFLICT (dataset_merkle_root) DO UPDATE SET "
+                        "calibration_hash = EXCLUDED.calibration_hash, "
+                        "calibration_passed = EXCLUDED.calibration_passed "
+                        "RETURNING snapshot_id"
+                    ),
+                    {
+                        "root": dataset_merkle_root,
+                        "calib": calibration_hash,
+                        "passed": calibration_passed,
+                    },
+                )
+            ).scalar_one()
+
+    async def fetch_simulation_runs(self, campaign_id: UUID) -> list[dict[str, Any]]:
+        """Return the per-variant simulation audit rows for Stage 08/09 derivation."""
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT variant_index, sharpe_raw_is, liquidation_occurred, "
+                        "returns_parquet_uri FROM simulation_runs "
+                        "WHERE campaign_id = :cid ORDER BY variant_index"
+                    ),
+                    {"cid": campaign_id},
+                )
+            ).mappings().all()
+        return [dict(row) for row in rows]
+
+    async def list_runnable_campaigns(self, limit: int = 10) -> list[UUID]:
+        """Campaigns still inside the autonomous pipeline (excluding SHADOW/terminal)."""
+        excluded = [state.value for state in TERMINAL_STATES]
+        excluded.append(CampaignState.ADMITTED_SHADOW.value)
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT campaign_id FROM research_campaigns "
+                        "WHERE NOT (current_state::text = ANY(:excluded)) "
+                        "ORDER BY created_at ASC LIMIT :limit"
+                    ),
+                    {"excluded": excluded, "limit": int(limit)},
+                )
+            ).scalars().all()
+        return list(rows)
