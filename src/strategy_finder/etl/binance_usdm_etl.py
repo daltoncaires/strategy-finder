@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-import io
+import shutil
+import tempfile
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -132,9 +135,7 @@ class BinanceUsdmVisionETL:
         folder = "markPriceKlines" if is_mark_price else "klines"
         dataset = "mark_index_1m" if is_mark_price else "klines_1m"
         url = f"{self.BASE_VISION_URL}/{folder}/{symbol}/1m/{symbol}-1m-{ym}.zip"
-        raw_csv = await self._download_and_extract_csv(url)
 
-        has_header = "open_time" in raw_csv.split(b"\n", 1)[0].decode("utf-8", "ignore")
         columns = [
             "open_time_ms",
             "open",
@@ -149,22 +150,23 @@ class BinanceUsdmVisionETL:
             "taker_buy_quote_vol",
             "ignore",
         ]
-        df = pl.read_csv(
-            io.BytesIO(raw_csv),
-            has_header=has_header,
-            new_columns=columns,
-            schema_overrides={
-                "open_time_ms": pl.Int64,
-                "close_time_ms": pl.Int64,
-                "open": pl.Float64,
-                "high": pl.Float64,
-                "low": pl.Float64,
-                "close": pl.Float64,
-                "volume": pl.Float64,
-                "quote_volume": pl.Float64,
-                "trade_count": pl.Int64,
-            },
-        )
+        async with self._extracted_csv(url) as csv_path:
+            df = pl.read_csv(
+                csv_path,
+                has_header=self._has_header(csv_path, "open_time"),
+                new_columns=columns,
+                schema_overrides={
+                    "open_time_ms": pl.Int64,
+                    "close_time_ms": pl.Int64,
+                    "open": pl.Float64,
+                    "high": pl.Float64,
+                    "low": pl.Float64,
+                    "close": pl.Float64,
+                    "volume": pl.Float64,
+                    "quote_volume": pl.Float64,
+                    "trade_count": pl.Int64,
+                },
+            )
 
         if is_mark_price:
             normalized = df.select(
@@ -197,34 +199,33 @@ class BinanceUsdmVisionETL:
         """Ingest index-price klines (basis = mark / index - 1)."""
         ym = f"{year:04d}-{month:02d}"
         url = f"{self.BASE_VISION_URL}/indexPriceKlines/{symbol}/1m/{symbol}-1m-{ym}.zip"
-        raw_csv = await self._download_and_extract_csv(url)
-        has_header = "open_time" in raw_csv.split(b"\n", 1)[0].decode("utf-8", "ignore")
-        df = pl.read_csv(
-            io.BytesIO(raw_csv),
-            has_header=has_header,
-            new_columns=[
-                "open_time_ms",
-                "open",
-                "high",
-                "low",
-                "close",
-                "volume",
-                "close_time_ms",
-                "quote_volume",
-                "trade_count",
-                "taker_buy_base_vol",
-                "taker_buy_quote_vol",
-                "ignore",
-            ],
-            schema_overrides={
-                "open_time_ms": pl.Int64,
-                "close_time_ms": pl.Int64,
-                "open": pl.Float64,
-                "high": pl.Float64,
-                "low": pl.Float64,
-                "close": pl.Float64,
-            },
-        )
+        async with self._extracted_csv(url) as csv_path:
+            df = pl.read_csv(
+                csv_path,
+                has_header=self._has_header(csv_path, "open_time"),
+                new_columns=[
+                    "open_time_ms",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "close_time_ms",
+                    "quote_volume",
+                    "trade_count",
+                    "taker_buy_base_vol",
+                    "taker_buy_quote_vol",
+                    "ignore",
+                ],
+                schema_overrides={
+                    "open_time_ms": pl.Int64,
+                    "close_time_ms": pl.Int64,
+                    "open": pl.Float64,
+                    "high": pl.Float64,
+                    "low": pl.Float64,
+                    "close": pl.Float64,
+                },
+            )
         normalized = df.select(
             (pl.col("close_time_ms") * 1_000).alias("timestamp_us"),
             (pl.col("close_time_ms") * 1_000 + 50_000).alias("available_at_us"),
@@ -240,18 +241,17 @@ class BinanceUsdmVisionETL:
     ) -> PartitionManifestRecord:
         ym = f"{year:04d}-{month:02d}"
         url = f"{self.BASE_VISION_URL}/fundingRate/{symbol}/{symbol}-fundingRate-{ym}.zip"
-        raw_csv = await self._download_and_extract_csv(url)
-        has_header = "calc_time" in raw_csv.split(b"\n", 1)[0].decode("utf-8", "ignore")
-        df = pl.read_csv(
-            io.BytesIO(raw_csv),
-            has_header=has_header,
-            new_columns=["calc_time_ms", "funding_interval_hours", "last_funding_rate"],
-            schema_overrides={
-                "calc_time_ms": pl.Int64,
-                "funding_interval_hours": pl.Int32,
-                "last_funding_rate": pl.Float64,
-            },
-        )
+        async with self._extracted_csv(url) as csv_path:
+            df = pl.read_csv(
+                csv_path,
+                has_header=self._has_header(csv_path, "calc_time"),
+                new_columns=["calc_time_ms", "funding_interval_hours", "last_funding_rate"],
+                schema_overrides={
+                    "calc_time_ms": pl.Int64,
+                    "funding_interval_hours": pl.Int32,
+                    "last_funding_rate": pl.Float64,
+                },
+            )
         normalized = df.select(
             (pl.col("calc_time_ms") * 1_000).alias("timestamp_us"),
             (pl.col("calc_time_ms") * 1_000).alias("funding_timestamp_us"),
@@ -267,30 +267,29 @@ class BinanceUsdmVisionETL:
     ) -> PartitionManifestRecord:
         ym = f"{year:04d}-{month:02d}"
         url = f"{self.BASE_VISION_URL}/bookTicker/{symbol}/{symbol}-bookTicker-{ym}.zip"
-        raw_csv = await self._download_and_extract_csv(url)
-        has_header = "best_bid_price" in raw_csv.split(b"\n", 1)[0].decode("utf-8", "ignore")
-        df = pl.read_csv(
-            io.BytesIO(raw_csv),
-            has_header=has_header,
-            new_columns=[
-                "update_id",
-                "best_bid_price",
-                "best_bid_qty",
-                "best_ask_price",
-                "best_ask_qty",
-                "transaction_time_ms",
-                "event_time_ms",
-            ],
-            schema_overrides={
-                "update_id": pl.Int64,
-                "best_bid_price": pl.Float64,
-                "best_bid_qty": pl.Float64,
-                "best_ask_price": pl.Float64,
-                "best_ask_qty": pl.Float64,
-                "transaction_time_ms": pl.Int64,
-                "event_time_ms": pl.Int64,
-            },
-        )
+        async with self._extracted_csv(url) as csv_path:
+            df = pl.read_csv(
+                csv_path,
+                has_header=self._has_header(csv_path, "best_bid_price"),
+                new_columns=[
+                    "update_id",
+                    "best_bid_price",
+                    "best_bid_qty",
+                    "best_ask_price",
+                    "best_ask_qty",
+                    "transaction_time_ms",
+                    "event_time_ms",
+                ],
+                schema_overrides={
+                    "update_id": pl.Int64,
+                    "best_bid_price": pl.Float64,
+                    "best_bid_qty": pl.Float64,
+                    "best_ask_price": pl.Float64,
+                    "best_ask_qty": pl.Float64,
+                    "transaction_time_ms": pl.Int64,
+                    "event_time_ms": pl.Int64,
+                },
+            )
         normalized = df.select(
             (pl.col("transaction_time_ms") * 1_000).alias("timestamp_us"),
             (pl.col("transaction_time_ms") * 1_000 + 50_000).alias("available_at_us"),
@@ -316,8 +315,8 @@ class BinanceUsdmVisionETL:
     ) -> PartitionManifestRecord:
         ym = f"{year:04d}-{month:02d}"
         url = f"{self.BASE_VISION_URL}/metrics/{symbol}/{symbol}-metrics-{ym}.zip"
-        raw_csv = await self._download_and_extract_csv(url)
-        df = pl.read_csv(io.BytesIO(raw_csv), has_header=True, infer_schema_length=1000)
+        async with self._extracted_csv(url) as csv_path:
+            df = pl.read_csv(csv_path, has_header=True, infer_schema_length=1000)
         create_col = "create_time" if "create_time" in df.columns else df.columns[0]
         oi_col = (
             "sum_open_interest_value"
@@ -411,19 +410,42 @@ class BinanceUsdmVisionETL:
             row_count=df.height,
         )
 
-    async def _download_and_extract_csv(self, url: str) -> bytes:
-        async with httpx.AsyncClient(
-            timeout=self._timeout,
-            follow_redirects=True,
-            transport=self._transport,
-        ) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-            csv_names = [n for n in zf.namelist() if n.endswith(".csv")]
-            if not csv_names:
-                raise RuntimeError(f"ZIP archive has no CSV: {url}")
-            return zf.read(csv_names[0])
+    @asynccontextmanager
+    async def _extracted_csv(self, url: str) -> AsyncIterator[Path]:
+        """Stream a monthly ZIP to disk and yield the extracted CSV path.
+
+        Monthly ``bookTicker`` archives reach several gigabytes; buffering the
+        whole archive and CSV in memory pins one core and dozens of gigabytes of
+        RSS. Streaming to a temporary file lets Polars memory-map the CSV and
+        parse it with every available thread.
+        """
+        with tempfile.TemporaryDirectory(prefix="sf_etl_") as tmp:
+            zip_path = Path(tmp) / "archive.zip"
+            async with (
+                httpx.AsyncClient(
+                    timeout=self._timeout,
+                    follow_redirects=True,
+                    transport=self._transport,
+                ) as client,
+                client.stream("GET", url) as resp,
+            ):
+                resp.raise_for_status()
+                with zip_path.open("wb") as handle:
+                    async for chunk in resp.aiter_bytes():
+                        handle.write(chunk)
+            with zipfile.ZipFile(zip_path) as zf:
+                csv_names = [name for name in zf.namelist() if name.endswith(".csv")]
+                if not csv_names:
+                    raise RuntimeError(f"ZIP archive has no CSV: {url}")
+                csv_path = Path(tmp) / "data.csv"
+                with zf.open(csv_names[0]) as src, csv_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=8 * 1024 * 1024)
+            yield csv_path
+
+    @staticmethod
+    def _has_header(csv_path: Path, marker: str) -> bool:
+        with csv_path.open("rb") as handle:
+            return marker in handle.readline(4096).decode("utf-8", "ignore")
 
     async def _download_json(self, url: str) -> object:
         async with httpx.AsyncClient(
