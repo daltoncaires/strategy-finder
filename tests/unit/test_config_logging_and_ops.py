@@ -476,7 +476,7 @@ def test_calibrate_forwards_usd_brl_and_skips_registration(
     monkeypatch.setattr(
         s06_mod.CompiledManifestSpec,
         "from_manifest",
-        classmethod(lambda cls, value: object()),
+        classmethod(lambda cls, value: SimpleNamespace(base_cadence="5m")),
     )
 
     panel = tmp_path / "panel.parquet"

@@ -287,6 +287,10 @@ def calibrate(
         MicrostructureConfig,
         NotionalMarginBracket,
     )
+    from strategy_finder.stages.s08_scientific_validation import (
+        Stage08ScientificValidation,
+        stage08_config_for,
+    )
 
     spec = CompiledManifestSpec.from_manifest(yaml.safe_load(manifest.read_text("utf-8")))
     real_panel = pl.read_parquet(panel)
@@ -294,7 +298,9 @@ def calibrate(
     bracket = NotionalMarginBracket(float("inf"), 0.005, 0.0, 100.0)
     suite = SpikeAndRecoveryCalibrationSuite(
         compiler=Stage06DeclarativeCompiler(),
-        stage08_validator=Stage08ValidatorAdapter(),
+        stage08_validator=Stage08ValidatorAdapter(
+            Stage08ScientificValidation(stage08_config_for(spec.base_cadence))
+        ),
         brackets_by_symbol={s: [bracket] for s in symbols},
         work_dir=work_dir,
         micro_cfg=MicrostructureConfig(usd_brl_initial_rate=usd_brl),
@@ -472,12 +478,19 @@ def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> An
         NotionalMarginBracket,
         Stage07UniversalResearchEngine,
     )
-    from strategy_finder.stages.s08_scientific_validation import Stage08ScientificValidation
+    from strategy_finder.stages.s08_scientific_validation import (
+        Stage08ScientificValidation,
+        stage08_config_for,
+    )
     from strategy_finder.stages.s09_economic_qualification import BRLAccountingInputs
     from strategy_finder.stages.s10_decision_knowledge import Stage10DecisionKnowledge
 
     cfg = config if isinstance(config, CampaignConfig) else CampaignConfig.model_validate(config)
     root = Path(cfg.lakehouse_root)
+    # The panel cadence fixes how a per-bar Sharpe is annualised; the manifest is
+    # the only place that declares it.
+    manifest_doc = yaml.safe_load(Path(cfg.manifest_path).read_text("utf-8")) or {}
+    cadence = (manifest_doc.get("universe_and_clock") or {}).get("base_cadence", "5m")
     store = FileManifestStore(
         manifest_path=Path(cfg.manifest_path),
         cache_dir=Path(cfg.cache_dir),
@@ -558,7 +571,7 @@ def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> An
         calibration_passed=cfg.calibration_passed,
         compiler=compiler,
         engine=engine,
-        stage08_validator=Stage08ScientificValidation(),
+        stage08_validator=Stage08ScientificValidation(stage08_config_for(cadence)),
         econ_inputs=BRLAccountingInputs(**cfg.econ.model_dump()),
         stage10=Stage10DecisionKnowledge(
             manifest_builder=StaticManifestBuilder(Path(cfg.production_manifest)),

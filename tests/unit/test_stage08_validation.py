@@ -13,6 +13,7 @@ from strategy_finder.stages.s08_scientific_validation import (
     compute_cpcv_pbo,
     compute_deflated_sharpe_ratio,
     compute_effective_trials,
+    stage08_config_for,
 )
 
 
@@ -77,3 +78,31 @@ def test_stage08_gate84_rejects_execution_fragility() -> None:
     outcome = validator.evaluate(strong, best_variant_idx=0, perturbed_oos_sharpe=0.25)
     assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
     assert outcome.failure_taxonomy == "EXECUTION_FRAGILITY"
+
+
+def test_annualization_factor_matches_cadence() -> None:
+    from strategy_finder.stages.s08_scientific_validation import (
+        annualization_factor_for,
+        stage08_config_for,
+    )
+
+    assert annualization_factor_for("5m") == 105_120.0
+    assert annualization_factor_for("1m") == 525_600.0
+    assert annualization_factor_for("4h") == 2_190.0
+    assert stage08_config_for("5m").annualization_factor == 105_120.0
+    with pytest.raises(ValueError, match="Unsupported cadence"):
+        annualization_factor_for("7m")
+
+
+def test_cadence_annualization_changes_the_oos_sharpe_gate() -> None:
+    # A per-bar Sharpe of 0.017 is ~0.27 annualised as daily bars (252) but ~5.4
+    # as five-minute bars (105120): the gate must use the panel cadence.
+    rng = np.random.default_rng(7)
+    returns = rng.normal(0.000011, 0.00066, size=(4000, 1))
+
+    _, daily_sr, _ = compute_cpcv_pbo(returns, ann_factor=252.0)
+    _, intraday_sr, _ = compute_cpcv_pbo(
+        returns, ann_factor=stage08_config_for("5m").annualization_factor
+    )
+
+    assert daily_sr < 0.8 < intraday_sr

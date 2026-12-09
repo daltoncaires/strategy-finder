@@ -84,6 +84,8 @@ Cada ponto no tempo aparece em $\frac{k}{S} \cdot C = 9$ caminhos OOS distintos,
 3. **Purging (Expurgo):** Remova do conjunto IS todas as observações cujo intervalo de *holding* $[t_{\text{entrada}}, t_{\text{saída}}]$ se sobreponha ao início de qualquer bloco OOS.
 4. **Embargo:** Após o término de cada bloco OOS, descarte do conjunto IS subsequente um buffer de $h_{\text{embargo}} = \max(2 \cdot \tau_{\text{max\_hold}},\; \tau_{\text{autocorr}})$ barras para eliminar dependência serial remanescente.
 
+> **Anualização.** O Sharpe OOS é calculado barra a barra e anualizado por $\sqrt{\text{barras/ano}}$ da cadência do painel: $525\,600$ (1m), $105\,120$ (5m), $35\,040$ (15m), $8\,760$ (1h) ou $2\,190$ (4h). O limite de $0{,}80$ e os alvos da suíte Spike-and-Recovery só são comparáveis nessa escala; usar o fator diário ($252$) subestima o Sharpe de painéis intradiários por um fator de $\sqrt{105\,120/252} \approx 20$.
+
 ### B. Cálculo da Probability of Backtest Overfitting (PBO)
 
 Para cada divisão $c \in \{1, \dots, 45\}$:

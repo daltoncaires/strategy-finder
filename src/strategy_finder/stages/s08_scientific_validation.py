@@ -15,6 +15,23 @@ from strategy_finder.domain.taxonomy import FailureTaxonomy
 
 EULER_MASCHERONI = 0.5772156649015329
 
+#: Bars per year for each supported cadence (crypto trades 24/7).
+BARS_PER_YEAR: dict[str, float] = {
+    "1m": 525_600.0,
+    "5m": 105_120.0,
+    "15m": 35_040.0,
+    "1h": 8_760.0,
+    "4h": 2_190.0,
+}
+
+
+def annualization_factor_for(cadence: str) -> float:
+    """Return the number of bars per year used to annualise a per-bar Sharpe."""
+    try:
+        return BARS_PER_YEAR[cadence]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported cadence for annualisation: {cadence!r}") from exc
+
 
 @dataclass(frozen=True)
 class Stage08Config:
@@ -29,7 +46,14 @@ class Stage08Config:
     cpcv_n_test_splits: int = 2
     embargo_bars: int = 5
     bootstrap_iterations: int = 2000
+    #: Bars per year. ``252`` is the daily-bar default; intraday callers must use
+    #: :func:`stage08_config_for` so the OOS Sharpe gate is on the same scale.
     annualization_factor: float = 252.0
+
+
+def stage08_config_for(cadence: str) -> Stage08Config:
+    """Config whose Sharpe annualisation matches the panel cadence."""
+    return Stage08Config(annualization_factor=annualization_factor_for(cadence))
 
 
 def _annualized_sharpe(returns: NDArray[np.float64], ann_factor: float) -> float:

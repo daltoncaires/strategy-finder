@@ -326,6 +326,13 @@ def test_ratify_prod_rejects_bad_signature(
 
 
 def _deps_config(tmp_path: Path) -> dict[str, object]:
+    # _build_deps reads the manifest cadence to annualise the Stage 08 Sharpe.
+    (tmp_path / "manifest.yaml").write_text(
+        "schema_version: strategy_manifest.v1\n"
+        "universe_and_clock:\n"
+        "  base_cadence: 5m\n",
+        encoding="utf-8",
+    )
     return {
         "lakehouse_root": str(tmp_path / "lakehouse"),
         "manifest_path": str(tmp_path / "manifest.yaml"),
