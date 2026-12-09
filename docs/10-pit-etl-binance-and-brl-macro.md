@@ -411,7 +411,8 @@ Restrições verificadas contra o bucket (`data/futures/um/monthly`):
 - **`bookTicker` mensal só existe de 2023-05 a 2024-04.** A partir de 2024-05 o
   arquivo mensal não é publicado (nem há versão diária), então uma campanha que
   dependa de `best_bid`/`best_ask` — o filtro de universo e o painel PiT — precisa
-  ficar dentro dessa janela.
+  ficar dentro dessa janela. O arquivo de **2024-04 está truncado**: cobre apenas
+  2024-04-01 00:00–06:47 UTC, então o último mês utilizável termina em 2024-04-01.
 - **`metrics` (open interest) não existe em granularidade mensal** para nenhum
   símbolo; só há o arquivo diário. Sem o dataset, o painel emite
   `open_interest_usdt` nulo (o CTE `oi` é substituído por um conjunto vazio) e o

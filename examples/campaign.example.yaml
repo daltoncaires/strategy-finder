@@ -19,7 +19,7 @@ feasibility:
   target_concurrent_positions: 3
   maker_ratio: 0.5
   median_spread_bps: 1.8
-  bar_volatility_pct: 0.42
+  bar_volatility_pct: 0.0042   # fração por barra (0.42% = 0.0042); o gate multiplica por 10_000
   avg_holding_bars: 24.0
   min_notional_usdt: 5.0
   adv_30d_usdt: 250000000.0

@@ -34,6 +34,9 @@ def test_example_campaign_config_loads() -> None:
     assert cfg.intelligence is not None
     assert cfg.intelligence.planned_variant_count_m == 4
     assert cfg.duckdb_threads >= 1
+    # Stage 03 multiplies this fraction by 10_000; a per-bar move of 42% would
+    # make the cost-friction gate meaningless.
+    assert 0.0 < cfg.feasibility.bar_volatility_pct < 0.05
 
 
 def test_example_production_manifest_is_referenced_by_the_config() -> None:
