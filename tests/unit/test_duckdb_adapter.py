@@ -287,6 +287,30 @@ def test_duckdb_connection_honours_resource_knobs(tmp_path: Path) -> None:
     assert memory.endswith(("MiB", "GiB"))
 
 
+def test_panel_without_metrics_dataset_yields_null_open_interest(tmp_path: Path) -> None:
+    # Binance Vision has no monthly ``metrics`` archive, so a real panel may lack
+    # the dataset entirely. The conditional ``oi`` CTE must still produce the
+    # column (all nulls) instead of failing the query.
+    _build_lakehouse(tmp_path)
+    metrics_dir = (
+        tmp_path
+        / "curated_pit"
+        / "exchange=binance_usdm"
+        / "dataset=metrics"
+    )
+    for parquet in metrics_dir.glob("**/*.parquet"):
+        parquet.unlink()
+
+    lake = DuckDBParquetLakehouse(tmp_path)
+    panel = lake.load_point_in_time_panel(
+        ["BTCUSDT"], "1m", BASE, BASE + timedelta(minutes=99), 150
+    ).collect()
+
+    assert "open_interest_usdt" in panel.columns
+    assert panel["open_interest_usdt"].null_count() == panel.height
+    assert panel.height == 100
+
+
 def test_panel_prunes_unrequested_symbols(tmp_path: Path) -> None:
     _build_lakehouse(tmp_path)
     eth_path = (

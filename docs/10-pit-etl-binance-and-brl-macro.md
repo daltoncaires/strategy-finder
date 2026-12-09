@@ -396,6 +396,29 @@ etl = BinanceUsdmVisionETL(
 )
 ```
 
+### 3.2 Disponibilidade dos arquivos mensais na Binance Vision
+
+Nem todo dataset existe para todo símbolo-mês. O `ingest_month` trata as fontes
+em duas classes:
+
+| Dataset | Classe | Comportamento em HTTP 404 |
+| --- | --- | --- |
+| `klines_1m`, `mark_index_1m`, `book_ticker` | obrigatório | aborta o símbolo-mês (`HTTPStatusError`) |
+| `index_1m`, `funding`, `metrics` | opcional | registra `optional_dataset_missing` e segue |
+
+Restrições verificadas contra o bucket (`data/futures/um/monthly`):
+
+- **`bookTicker` mensal só existe de 2023-05 a 2024-04.** A partir de 2024-05 o
+  arquivo mensal não é publicado (nem há versão diária), então uma campanha que
+  dependa de `best_bid`/`best_ask` — o filtro de universo e o painel PiT — precisa
+  ficar dentro dessa janela.
+- **`metrics` (open interest) não existe em granularidade mensal** para nenhum
+  símbolo; só há o arquivo diário. Sem o dataset, o painel emite
+  `open_interest_usdt` nulo (o CTE `oi` é substituído por um conjunto vazio) e o
+  `depth-coverage`/`incomplete` continuam válidos.
+- Os `bookTicker` mensais são grandes (0,4–7 GB por símbolo-mês); planeje o
+  backfill por universo pequeno e janela curta.
+
 ---
 
 ## 4. Ingestor dos Benchmarks Econômicos Brasileiros (`src/strategy_finder/etl/brl_macro_etl.py`)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import operator
+import re
 from datetime import datetime
+from functools import partial
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, Literal, Protocol
 
@@ -126,11 +128,7 @@ _SAFE_COMPARISONS: dict[type[ast.cmpop], Any] = {
 
 def compile_boolean_expr_to_polars(expr_str: str, allowed_columns: set[str]) -> pl.Expr:
     """Translate a declarative boolean expression into a Polars predicate via AST."""
-    normalized = (
-        expr_str.replace(" AND ", " and ")
-        .replace(" OR ", " or ")
-        .replace(" NOT ", " not ")
-    )
+    normalized = re.sub(r"\b(AND|OR|NOT)\b", lambda m: m.group(1).lower(), expr_str)
     tree = ast.parse(normalized, mode="eval")
 
     def _visit(node: ast.AST) -> Any:
@@ -178,6 +176,77 @@ def compile_boolean_expr_to_polars(expr_str: str, allowed_columns: set[str]) -> 
     if not isinstance(compiled, pl.Expr):
         raise ValueError("Expression must resolve to a boolean Polars predicate.")
     return compiled
+
+
+def split_max_holding_clause(expr_str: str) -> tuple[str | None, int | None]:
+    """Split a ``holding_bars`` time-stop from an exit predicate.
+
+    ``holding_bars`` cannot be a vectorised panel column: it only exists inside
+    the sequential position-state machine. The compiler therefore supports it
+    solely as an OR-ed maximum-holding cap (``... OR holding_bars >= N``) and
+    extracts that bound as an exact integer. Every other use fails closed.
+
+    Returns ``(remaining_expression, max_holding_bars)``; ``remaining_expression``
+    is ``None`` when the cap was the only clause.
+    """
+    normalized = re.sub(r"\b(AND|OR|NOT)\b", lambda m: m.group(1).lower(), expr_str)
+    tree = ast.parse(normalized, mode="eval")
+
+    def _mentions(node: ast.AST) -> bool:
+        return any(
+            isinstance(child, ast.Name) and child.id == "holding_bars"
+            for child in ast.walk(node)
+        )
+
+    if not _mentions(tree):
+        return expr_str, None
+
+    body = tree.body
+    if isinstance(body, ast.BoolOp):
+        if not isinstance(body.op, ast.Or):
+            raise ValueError(
+                "holding_bars is only supported as an OR-ed maximum-holding cap "
+                "(e.g. 'feature >= x OR holding_bars >= N')."
+            )
+        terms: list[ast.expr] = list(body.values)
+    else:
+        terms = [body]
+
+    remaining: list[ast.expr] = []
+    bound: int | None = None
+    for term in terms:
+        if not _mentions(term):
+            remaining.append(term)
+            continue
+        if bound is not None:
+            raise ValueError("holding_bars may appear in at most one OR clause.")
+        if (
+            not isinstance(term, ast.Compare)
+            or len(term.ops) != 1
+            or not isinstance(term.ops[0], (ast.GtE, ast.Gt))
+            or not isinstance(term.left, ast.Name)
+            or term.left.id != "holding_bars"
+            or not isinstance(term.comparators[0], ast.Constant)
+            or isinstance(term.comparators[0].value, bool)
+            or not isinstance(term.comparators[0].value, int)
+        ):
+            raise ValueError(
+                "holding_bars must appear as 'holding_bars >= <int>' in an OR clause."
+            )
+        value = int(term.comparators[0].value)
+        bound = value if isinstance(term.ops[0], ast.GtE) else value + 1
+        if bound < 1:
+            raise ValueError("holding_bars bound must be >= 1.")
+
+    if bound is None:  # pragma: no cover - guarded by _mentions
+        raise ValueError("holding_bars clause could not be parsed.")
+    if not remaining:
+        return None, bound
+    rebuilt: ast.expr = (
+        remaining[0] if len(remaining) == 1 else ast.BoolOp(op=ast.Or(), values=remaining)
+    )
+    ast.fix_missing_locations(rebuilt)
+    return ast.unparse(rebuilt), bound
 
 
 # ============================================================================
@@ -339,8 +408,18 @@ class Stage06DeclarativeCompiler:
         sig = spec.signal_and_sizing
         long_entry = compile_boolean_expr_to_polars(sig.entry_long_expr, available_cols)
         short_entry = compile_boolean_expr_to_polars(sig.entry_short_expr, available_cols)
-        long_exit = compile_boolean_expr_to_polars(sig.exit_long_expr, available_cols)
-        short_exit = compile_boolean_expr_to_polars(sig.exit_short_expr, available_cols)
+        long_exit_src, max_hold_long = split_max_holding_clause(sig.exit_long_expr)
+        short_exit_src, max_hold_short = split_max_holding_clause(sig.exit_short_expr)
+        long_exit = (
+            compile_boolean_expr_to_polars(long_exit_src, available_cols)
+            if long_exit_src is not None
+            else pl.lit(False)
+        )
+        short_exit = (
+            compile_boolean_expr_to_polars(short_exit_src, available_cols)
+            if short_exit_src is not None
+            else pl.lit(False)
+        )
 
         lf = lf.with_columns(
             (pl.int_range(0, pl.len()).over("symbol") >= spec.feature_dag.warmup_bars).alias(
@@ -359,7 +438,14 @@ class Stage06DeclarativeCompiler:
         )
         lf = lf.with_columns(
             pl.struct(["_raw_entry", "_exit_long", "_exit_short"])
-            .map_batches(self._resolve_position_state, return_dtype=pl.Int8)
+            .map_batches(
+                partial(
+                    self._resolve_position_state,
+                    max_hold_long=max_hold_long,
+                    max_hold_short=max_hold_short,
+                ),
+                return_dtype=pl.Int8,
+            )
             .over("symbol")
             .alias("position_side")
         )
@@ -435,7 +521,11 @@ class Stage06DeclarativeCompiler:
         return expr.cast(target_dtype)
 
     @staticmethod
-    def _resolve_position_state(struct_series: pl.Series) -> pl.Series:
+    def _resolve_position_state(
+        struct_series: pl.Series,
+        max_hold_long: int | None = None,
+        max_hold_short: int | None = None,
+    ) -> pl.Series:
         """Deterministic position state machine per asset (LONG=1, SHORT=-1, FLAT=0)."""
         entries = struct_series.struct.field("_raw_entry").to_numpy()
         exit_l = struct_series.struct.field("_exit_long").to_numpy()
@@ -444,11 +534,22 @@ class Stage06DeclarativeCompiler:
         n = len(entries)
         out = np.zeros(n, dtype=np.int8)
         state = 0
+        age = 0
         for i in range(n):
-            if state == 1 and bool(exit_l[i]) or state == -1 and bool(exit_s[i]):
-                state = 0
+            if state != 0:
+                age += 1
+                if state == 1:
+                    time_stop = max_hold_long is not None and age >= max_hold_long
+                    feature_stop = bool(exit_l[i])
+                else:
+                    time_stop = max_hold_short is not None and age >= max_hold_short
+                    feature_stop = bool(exit_s[i])
+                if feature_stop or time_stop:
+                    state = 0
+                    age = 0
             if state == 0 and entries[i] != 0:
                 state = int(entries[i])
+                age = 0
             out[i] = state
         return pl.Series(out, dtype=pl.Int8)
 

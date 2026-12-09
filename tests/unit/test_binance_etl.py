@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -179,3 +180,176 @@ async def test_http_error_propagates(tmp_path: Path) -> None:
     )
     with pytest.raises(httpx.HTTPStatusError):
         await etl.ingest_monthly_funding(SYMBOL, YEAR, MONTH)
+
+
+def _missing_handler(*missing: str):
+    """Serve every archive except the requested datasets, which return 404."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if any(f"/{name}/" in url for name in missing):
+            return httpx.Response(404)
+        return _handler(request)
+
+    return handler
+
+
+async def test_ingest_month_skips_optional_datasets_absent_from_vision(
+    tmp_path: Path,
+) -> None:
+    # Binance Vision never publishes monthly ``metrics``; index and funding can
+    # also be absent for some symbol-months. Those 404s must not abort the month.
+    transport = httpx.MockTransport(
+        _missing_handler("metrics", "indexPriceKlines", "fundingRate")
+    )
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=transport)
+
+    records = await etl.ingest_month(SYMBOL, YEAR, MONTH)
+
+    assert [record.dataset for record in records] == [
+        "klines_1m",
+        "mark_index_1m",
+        "book_ticker",
+    ]
+    for dataset in ("index_1m", "funding", "metrics"):
+        assert not (
+            tmp_path
+            / "curated_pit"
+            / "exchange=binance_usdm"
+            / f"dataset={dataset}"
+            / f"symbol={SYMBOL}"
+            / f"year={YEAR:04d}"
+            / f"month={MONTH:02d}"
+        ).exists()
+
+
+async def test_optional_dataset_reraises_non_404(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/metrics/" in str(request.url):
+            return httpx.Response(503)
+        return _handler(request)
+
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        await etl.ingest_month(SYMBOL, YEAR, MONTH)
+    assert excinfo.value.response.status_code == 503
+
+
+async def test_required_dataset_404_is_not_swallowed(tmp_path: Path) -> None:
+    transport = httpx.MockTransport(_missing_handler("klines"))
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=transport)
+    with pytest.raises(httpx.HTTPStatusError):
+        await etl.ingest_month(SYMBOL, YEAR, MONTH)
+
+
+class _StubLiquidationSource:
+    def __init__(self, frame: pl.DataFrame | None) -> None:
+        self._frame = frame
+        self.calls: list[tuple[str, int, int]] = []
+
+    def load_liquidations(
+        self, symbol: str, year: int, month: int
+    ) -> pl.DataFrame | None:
+        self.calls.append((symbol, year, month))
+        return self._frame
+
+
+async def test_liquidations_are_ingested_from_external_source(tmp_path: Path) -> None:
+    source = _StubLiquidationSource(
+        pl.DataFrame(
+            {
+                "timestamp_us": [1699999999000000, 1700000001000000],
+                "side": ["buy", "SELL"],
+                "price": [100.0, 101.0],
+                "qty": [2.0, 3.0],
+            }
+        )
+    )
+    etl = _etl(tmp_path, liquidation_source=source)
+
+    record = await etl.ingest_monthly_liquidations(SYMBOL, YEAR, MONTH)
+
+    assert record is not None
+    frame = pl.read_parquet(record.parquet_path)
+    assert frame["side"].to_list() == ["BUY", "SELL"]
+    assert frame["notional_usdt"].to_list() == pytest.approx([200.0, 303.0])
+    assert frame["available_at_us"][0] - frame["timestamp_us"][0] == 50_000
+    assert source.calls == [(SYMBOL, YEAR, MONTH)]
+
+
+async def test_liquidations_are_skipped_without_source_or_rows(tmp_path: Path) -> None:
+    assert await _etl(tmp_path).ingest_monthly_liquidations(SYMBOL, YEAR, MONTH) is None
+
+    empty = _etl(tmp_path, liquidation_source=_StubLiquidationSource(pl.DataFrame()))
+    assert await empty.ingest_monthly_liquidations(SYMBOL, YEAR, MONTH) is None
+
+    missing = _etl(tmp_path, liquidation_source=_StubLiquidationSource(None))
+    assert await missing.ingest_monthly_liquidations(SYMBOL, YEAR, MONTH) is None
+
+
+async def test_ingest_month_appends_liquidations_partition(tmp_path: Path) -> None:
+    source = _StubLiquidationSource(
+        pl.DataFrame(
+            {
+                "timestamp_us": [1699999999000000],
+                "side": ["BUY"],
+                "price": [100.0],
+                "qty": [1.0],
+            }
+        )
+    )
+    records = await _etl(tmp_path, liquidation_source=source).ingest_month(
+        SYMBOL, YEAR, MONTH
+    )
+    assert records[-1].dataset == "liquidations"
+
+
+def _exchange_info_handler(request: httpx.Request) -> httpx.Response:
+    if "/fapi/v1/exchangeInfo" in str(request.url):
+        return httpx.Response(
+            200,
+            json={
+                "symbols": [
+                    {
+                        "symbol": "BTCUSDT",
+                        "onboardDate": 1_600_000_000_000,
+                        "status": "TRADING",
+                        "contractType": "PERPETUAL",
+                        "quoteAsset": "USDT",
+                    }
+                ]
+            },
+        )
+    return httpx.Response(404)
+
+
+async def test_ingest_exchange_info_writes_snapshot(tmp_path: Path) -> None:
+    etl = BinanceUsdmVisionETL(
+        tmp_path, http_transport=httpx.MockTransport(_exchange_info_handler)
+    )
+    summary = await etl.ingest_exchange_info(as_of=date(2026, 12, 8))
+
+    assert summary["row_count"] == 1
+    assert summary["snapshot_date"] == "2026-12-08"
+    target = (
+        tmp_path
+        / "curated_pit"
+        / "exchange=binance_usdm"
+        / "dataset=exchange_info"
+        / "snapshot_date=2026-12-08"
+        / "exchange_info.parquet"
+    )
+    frame = pl.read_parquet(target)
+    assert frame["symbol"].to_list() == ["BTCUSDT"]
+    assert frame["onboard_date_us"].to_list() == [1_600_000_000_000_000]
+
+
+async def test_ingest_exchange_info_without_symbols_raises(tmp_path: Path) -> None:
+    etl = BinanceUsdmVisionETL(
+        tmp_path,
+        http_transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"symbols": []})
+        ),
+    )
+    with pytest.raises(RuntimeError, match="no symbols"):
+        await etl.ingest_exchange_info()

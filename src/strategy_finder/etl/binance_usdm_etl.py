@@ -7,6 +7,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import polars as pl
@@ -69,15 +70,56 @@ class BinanceUsdmVisionETL:
         records = [
             await self.ingest_monthly_klines(symbol, year, month, is_mark_price=False),
             await self.ingest_monthly_klines(symbol, year, month, is_mark_price=True),
-            await self.ingest_monthly_index_klines(symbol, year, month),
-            await self.ingest_monthly_funding(symbol, year, month),
+            await self._optional_dataset(
+                self.ingest_monthly_index_klines(symbol, year, month),
+                "index_1m",
+                symbol,
+                year,
+                month,
+            ),
+            await self._optional_dataset(
+                self.ingest_monthly_funding(symbol, year, month),
+                "funding",
+                symbol,
+                year,
+                month,
+            ),
             await self.ingest_monthly_book_ticker(symbol, year, month),
-            await self.ingest_monthly_metrics(symbol, year, month),
+            await self._optional_dataset(
+                self.ingest_monthly_metrics(symbol, year, month),
+                "metrics",
+                symbol,
+                year,
+                month,
+            ),
         ]
+        records = [record for record in records if record is not None]
         liquidations = await self.ingest_monthly_liquidations(symbol, year, month)
         if liquidations is not None:
             records.append(liquidations)
         return records
+
+    async def _optional_dataset(
+        self,
+        awaitable: Any,
+        dataset: str,
+        symbol: str,
+        year: int,
+        month: int,
+    ) -> PartitionManifestRecord | None:
+        """Skip archives the exchange never published (HTTP 404) for this period."""
+        try:
+            return await awaitable
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                logger.warning(
+                    "optional_dataset_missing",
+                    dataset=dataset,
+                    symbol=symbol,
+                    period=f"{year:04d}-{month:02d}",
+                )
+                return None
+            raise
 
     async def ingest_monthly_klines(
         self,

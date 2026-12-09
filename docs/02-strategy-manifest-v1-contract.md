@@ -152,6 +152,7 @@ Antes de emitir o manifesto no Estágio 06 e antes de aceitá-lo no Trader Bot, 
 1. **Aciclicidade e Ordenação Topológica (`feature_dag`):**
 * O compilador ordena os nós em ordem topológica estrita e rejeita referências circulares ou nós órfãos não consumidos por `signal_and_sizing`.
 * Nenhum operador pode aceitar parâmetros negativos de deslocamento (*look-ahead* impossível por construção da gramática).
+* **`holding_bars` (teto de permanência):** não é uma coluna do painel vetorizado — é o contador sequencial de barras desde a abertura da posição, mantido pela máquina de estados do compilador. Por isso só é aceito como cláusula *OR-ed* de teto (`... OR holding_bars >= N`), que o compilador extrai como limite inteiro exato; qualquer outro uso (em expressão de entrada, dentro de `AND`, ou comparado a uma coluna) é rejeitado.
 
 
 2. **Alinhamento de Disponibilidade Temporal (*Point-in-Time*):**

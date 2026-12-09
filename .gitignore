@@ -39,3 +39,10 @@ coverage.xml
 /calibration_out/
 /pgdata/
 *.log
+
+# Machine-specific campaign wiring for a real-data run
+/campaign.local.yaml
+/production_manifest.local.yaml
+
+# uv lockfile is machine-generated for local runs
+/uv.lock

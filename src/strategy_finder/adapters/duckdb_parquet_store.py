@@ -165,6 +165,7 @@ class DuckDBParquetLakehouse:
 
         has_index = self._has_dataset("index_1m")
         has_liquidations = self._has_dataset("liquidations")
+        has_metrics = self._has_dataset("metrics")
 
         klines_cte = self._klines_cte(cadence, bar_us)
         marks_cte = self._marks_cte(cadence, bar_us)
@@ -182,6 +183,21 @@ class DuckDBParquetLakehouse:
             "ON k.symbol = i.symbol AND i.available_at_us <= k.decision_time_us"
             if has_index
             else ""
+        )
+        oi_cte = (
+            """oi AS (
+                SELECT symbol, available_at_us, open_interest_usdt
+                FROM read_parquet($metrics, hive_partitioning = true, union_by_name = true)
+                WHERE timestamp_us BETWEEN ($start_us - 3600000000) AND ($end_us + $offset_us)
+                  AND symbol IN (SELECT symbol FROM symbols_filter)
+            )"""
+            if has_metrics
+            else """oi AS (
+                SELECT CAST(NULL AS VARCHAR) AS symbol,
+                       CAST(NULL AS BIGINT) AS available_at_us,
+                       CAST(NULL AS DOUBLE) AS open_interest_usdt
+                WHERE FALSE
+            )"""
         )
         liq_cte = ""
         liq_join = ""
@@ -226,12 +242,7 @@ class DuckDBParquetLakehouse:
             WHERE timestamp_us BETWEEN ($start_us - 28800000000) AND ($end_us + $offset_us)
               AND symbol IN (SELECT symbol FROM symbols_filter)
         ),
-        oi AS (
-            SELECT symbol, available_at_us, open_interest_usdt
-            FROM read_parquet($metrics, hive_partitioning = true, union_by_name = true)
-            WHERE timestamp_us BETWEEN ($start_us - 3600000000) AND ($end_us + $offset_us)
-              AND symbol IN (SELECT symbol FROM symbols_filter)
-        )
+        {oi_cte}
         {index_cte}
         {liq_cte}
         SELECT
@@ -278,7 +289,6 @@ class DuckDBParquetLakehouse:
             "symbols": symbols,
             "books": self._glob("book_ticker"),
             "funding": self._glob("funding"),
-            "metrics": self._glob("metrics"),
             "start_us": start_us,
             "end_us": end_us,
             "offset_us": offset_us,
@@ -289,6 +299,8 @@ class DuckDBParquetLakehouse:
             params["index_1m"] = self._glob("index_1m")
         if has_liquidations:
             params["liquidations"] = self._glob("liquidations")
+        if has_metrics:
+            params["metrics"] = self._glob("metrics")
 
         with self._connect() as con:
             relation = con.sql(query, params=params)
