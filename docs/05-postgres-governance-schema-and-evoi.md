@@ -378,4 +378,4 @@ O Estágio 05 não confia no `calibration_passed` do YAML quando há repositóri
 
 ### B. Snapshot PIT (`pit_dataset_snapshots`)
 
-`PostgresGovernanceRepository._persist_stage_artifacts` grava o snapshot quando a campanha entra em `05_PIT_DATA_LOCKED` ou `07_REJECTED_DATA_INADMISSIBLE`, com *upsert* por `parquet_merkle_root` (o Merkle root é único). Em seguida atualiza `research_campaigns.snapshot_id`, fechando o vínculo entre a campanha e o conjunto exato de partições Parquet que a alimentou. Como o root é determinístico, reprocessar o mesmo painel não duplica snapshots.
+`PostgresGovernanceRepository._persist_stage_artifacts` grava o snapshot quando a campanha entra em `05_PIT_DATA_LOCKED` ou `07_REJECTED_DATA_INADMISSIBLE`, com *upsert* por `dataset_merkle_root` (o Merkle root é único). Em seguida atualiza `research_campaigns.snapshot_id`, fechando o vínculo entre a campanha e o conjunto exato de partições Parquet que a alimentou. Como o root é determinístico, reprocessar o mesmo painel não duplica snapshots.
