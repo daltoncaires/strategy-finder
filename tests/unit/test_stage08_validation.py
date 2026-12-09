@@ -1,9 +1,14 @@
 """Unit tests for Stage 08 Scientific Validation (DSR, CPCV/PBO, Bootstrap, Gate 8.4)."""
 
+import math
+
 import numpy as np
+import pytest
+from scipy.stats import norm
 
 from strategy_finder.domain.state_machine import CampaignState
 from strategy_finder.stages.s08_scientific_validation import (
+    EULER_MASCHERONI,
     Stage08ScientificValidation,
     compute_cpcv_pbo,
     compute_deflated_sharpe_ratio,
@@ -43,10 +48,32 @@ def test_cpcv_pbo_distinguishes_alpha_from_noise() -> None:
     assert pbo_noise >= 0.30
 
 
+def test_dsr_matches_docs04_reference_formula() -> None:
+    rng = np.random.default_rng(5)
+    returns = rng.standard_t(df=5, size=900) * 0.01 + 0.0012
+    k_eff, historical = 2.5, 40
+    k_total = k_eff + historical
+
+    sr = float(np.mean(returns) / np.std(returns, ddof=1))
+    z = (returns - np.mean(returns)) / np.std(returns, ddof=1)
+    g3 = float(np.mean(z**3))
+    g4 = float(np.mean(z**4))
+    sr_var = (1.0 - g3 * sr + ((g4 - 1.0) / 4.0) * sr**2) / (len(returns) - 1)
+    sr_std = math.sqrt(sr_var)
+    z1 = norm.ppf(1.0 - 1.0 / k_total)
+    z2 = norm.ppf(1.0 - 1.0 / (k_total * math.e))
+    sr0 = sr_std * ((1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2)
+    expected = float(norm.cdf((sr - sr0) / sr_std))
+
+    assert compute_deflated_sharpe_ratio(
+        returns, k_eff=k_eff, historical_independent_trials=historical
+    ) == pytest.approx(expected, rel=1e-12)
+
+
 def test_stage08_gate84_rejects_execution_fragility() -> None:
     rng = np.random.default_rng(42)
     strong = rng.normal(0.004, 0.01, size=(400, 1))
     validator = Stage08ScientificValidation()
     outcome = validator.evaluate(strong, best_variant_idx=0, perturbed_oos_sharpe=0.25)
-    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL_NOISE
+    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
     assert outcome.failure_taxonomy == "EXECUTION_FRAGILITY"

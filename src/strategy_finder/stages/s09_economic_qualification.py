@@ -1,8 +1,56 @@
-"""Stage 09: Economic Qualification vs TESOURO_SELIC_NET_BRL."""
+"""Stage 09: Economic qualification of BRL net excess return vs TESOURO_SELIC_NET_BRL."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from strategy_finder.domain.state_machine import CampaignState, StageOutcome
+from strategy_finder.domain.taxonomy import FailureTaxonomy
+
+
+@dataclass(frozen=True)
+class BRLAccountingInputs:
+    """Inputs for the dual-ledger BRL decomposition (hedged vs unhedged)."""
+
+    initial_capital_brl: float
+    strategy_return_usdt: float
+    usd_brl_entry_ask: float
+    usd_brl_exit_bid: float
+    tesouro_selic_net_brl_return: float
+    selic_effective_return: float
+    sofr_return: float
+    horizon_years: float
+    max_drawdown_oos: float
+    spot_fee: float = 0.001
+    ir_rate: float = 0.15
+    hedge_cost_annual: float = 0.0045
+
+
+def compute_brl_returns(inp: BRLAccountingInputs) -> dict[str, float]:
+    """Decompose the artifact's USDT return into net BRL (hedged and unhedged)."""
+    c0 = inp.initial_capital_brl
+    entry_usdt = c0 / (inp.usd_brl_entry_ask * (1.0 + inp.spot_fee))
+    final_usdt = entry_usdt * (1.0 + inp.strategy_return_usdt)
+
+    gross_brl_unhedged = final_usdt * inp.usd_brl_exit_bid * (1.0 - inp.spot_fee)
+    gain_unhedged = max(0.0, gross_brl_unhedged - c0)
+    net_brl_unhedged = gross_brl_unhedged - inp.ir_rate * gain_unhedged
+    r_unhedged = net_brl_unhedged / c0 - 1.0
+
+    carry = (1.0 + inp.selic_effective_return) / (1.0 + inp.sofr_return) - 1.0
+    hedge_drag = (1.0 + inp.hedge_cost_annual) ** inp.horizon_years - 1.0
+    gross_hedged = (
+        (1.0 + inp.strategy_return_usdt) * (1.0 + carry) * (1.0 - hedge_drag) - 1.0
+    )
+    net_hedged = gross_hedged - inp.ir_rate * max(0.0, gross_hedged)
+    r_hedged = net_hedged
+
+    return {
+        "artifact_brl_unhedged_return": r_unhedged,
+        "artifact_brl_hedged_return": r_hedged,
+        "delta_r_brl_unhedged": r_unhedged - inp.tesouro_selic_net_brl_return,
+        "delta_r_brl_hedged": r_hedged - inp.tesouro_selic_net_brl_return,
+    }
 
 
 class Stage09EconomicQualification:
@@ -12,6 +60,39 @@ class Stage09EconomicQualification:
         self.annual_risk_premium_pp = annual_risk_premium_pp
         self.max_dd = max_dd
 
+    @property
+    def stage_name(self) -> str:
+        return "stage_09_economic_qualification"
+
+    def evaluate(self, inp: BRLAccountingInputs) -> StageOutcome:
+        """Compute the BRL decomposition and apply the Gate 09 hurdle."""
+        metrics = compute_brl_returns(inp)
+        required_excess = (1.0 + self.annual_risk_premium_pp) ** inp.horizon_years - 1.0
+        evidence = {
+            **{k: round(v, 6) for k, v in metrics.items()},
+            "tesouro_selic_net_brl": round(inp.tesouro_selic_net_brl_return, 6),
+            "required_excess_period": round(required_excess, 6),
+            "max_drawdown_oos": round(inp.max_drawdown_oos, 6),
+        }
+
+        if inp.max_drawdown_oos > self.max_dd:
+            return StageOutcome(
+                next_state=CampaignState.REJECTED_ECONOMIC_HURDLE,
+                failure_taxonomy=FailureTaxonomy.DRAWDOWN_LIMIT_BREACHED,
+                evidence_payload={**evidence, "reason": "DRAWDOWN_LIMIT_BREACHED"},
+            )
+        if metrics["delta_r_brl_hedged"] < required_excess:
+            return StageOutcome(
+                next_state=CampaignState.REJECTED_ECONOMIC_HURDLE,
+                failure_taxonomy=FailureTaxonomy.BELOW_SELIC_HURDLE,
+                evidence_payload={**evidence, "reason": "BELOW_SELIC_HURDLE"},
+            )
+        return StageOutcome(
+            next_state=CampaignState.ECONOMICALLY_QUALIFIED,
+            failure_taxonomy=FailureTaxonomy.NONE,
+            evidence_payload=evidence,
+        )
+
     def execute(
         self,
         artifact_return_brl_hedged: float,
@@ -20,29 +101,25 @@ class Stage09EconomicQualification:
         max_drawdown_oos: float,
         horizon_days: int = 252,
     ) -> StageOutcome:
-        required_excess = (1.0 + self.annual_risk_premium_pp) ** (horizon_days / 252.0) - 1.0
+        """Legacy direct-return entry point retained for callers with precomputed BRL returns."""
+        horizon_years = horizon_days / 252.0
+        required_excess = (1.0 + self.annual_risk_premium_pp) ** horizon_years - 1.0
         delta_r_hedged = artifact_return_brl_hedged - tesouro_selic_net_brl
         delta_r_unhedged = artifact_return_brl_unhedged - tesouro_selic_net_brl
-
+        evidence = {
+            "delta_r_hedged": delta_r_hedged,
+            "delta_r_unhedged": delta_r_unhedged,
+            "required_excess": required_excess,
+            "max_drawdown_oos": max_drawdown_oos,
+        }
         if delta_r_hedged < required_excess or max_drawdown_oos > self.max_dd:
             return StageOutcome(
-                next_state=CampaignState.REJECTED_ECON_HURDLE,
-                failure_taxonomy="ECON_HURDLE_NOT_MET",
-                evidence_payload={
-                    "delta_r_hedged": delta_r_hedged,
-                    "delta_r_unhedged": delta_r_unhedged,
-                    "required_excess": required_excess,
-                    "max_drawdown_oos": max_drawdown_oos,
-                },
+                next_state=CampaignState.REJECTED_ECONOMIC_HURDLE,
+                failure_taxonomy=FailureTaxonomy.BELOW_SELIC_HURDLE,
+                evidence_payload=evidence,
             )
-
         return StageOutcome(
-            next_state=CampaignState.ECON_QUALIFICATION_PASSED,
-            failure_taxonomy="NONE",
-            evidence_payload={
-                "delta_r_hedged": delta_r_hedged,
-                "delta_r_unhedged": delta_r_unhedged,
-                "required_excess": required_excess,
-                "max_drawdown_oos": max_drawdown_oos,
-            },
+            next_state=CampaignState.ECONOMICALLY_QUALIFIED,
+            failure_taxonomy=FailureTaxonomy.NONE,
+            evidence_payload=evidence,
         )

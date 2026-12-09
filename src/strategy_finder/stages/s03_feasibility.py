@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 
 from strategy_finder.domain.state_machine import CampaignState, StageOutcome
+from strategy_finder.domain.taxonomy import FailureTaxonomy
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ class Stage03EconomicFeasibility:
         if per_slot_usdt < inp.min_notional_usdt * 1.25 or per_slot_usdt > inp.adv_30d_usdt * 0.005:
             return StageOutcome(
                 next_state=CampaignState.REJECTED_FEASIBILITY,
-                failure_taxonomy="CAPITAL_INFEASIBLE",
+                failure_taxonomy=FailureTaxonomy.INSUFFICIENT_CAPACITY,
                 evidence_payload={"per_slot_usdt": per_slot_usdt},
             )
 
@@ -50,7 +51,7 @@ class Stage03EconomicFeasibility:
         if expected_move_bps < 2.0 * rt_cost_bps:
             return StageOutcome(
                 next_state=CampaignState.REJECTED_FEASIBILITY,
-                failure_taxonomy="COST_FRICTION_EXCEEDED",
+                failure_taxonomy=FailureTaxonomy.COST_FRICTION_EXCEEDED,
                 evidence_payload={
                     "expected_move_bps": expected_move_bps,
                     "round_trip_cost_bps": rt_cost_bps,
@@ -60,7 +61,7 @@ class Stage03EconomicFeasibility:
         if inp.expected_annual_gross_return_brl < inp.annual_hurdle_brl:
             return StageOutcome(
                 next_state=CampaignState.REJECTED_FEASIBILITY,
-                failure_taxonomy="ECON_HURDLE_NOT_MET",
+                failure_taxonomy=FailureTaxonomy.BELOW_SELIC_HURDLE,
                 evidence_payload={
                     "expected_annual_gross_return_brl": inp.expected_annual_gross_return_brl,
                     "annual_hurdle_brl": inp.annual_hurdle_brl,
@@ -69,7 +70,7 @@ class Stage03EconomicFeasibility:
 
         return StageOutcome(
             next_state=CampaignState.FEASIBILITY_PASSED,
-            failure_taxonomy="NONE",
+            failure_taxonomy=FailureTaxonomy.NONE,
             evidence_payload={
                 "per_slot_usdt": per_slot_usdt,
                 "expected_move_bps": expected_move_bps,

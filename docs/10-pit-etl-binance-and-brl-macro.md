@@ -344,6 +344,60 @@ class BinanceUsdmVisionETL:
 
 ---
 
+### 3.1 Uso do CLI e profundidade L2 (`--l2-depth-root`)
+
+O `bookTicker` da Binance Vision expõe apenas L1 (melhor bid/ask). Para usar profundidade L2 real, informe um diretório Hive particionado com snapshots de livro:
+
+```bash
+strategy-finder etl-binance \
+  --symbol BTCUSDT \
+  --year 2026 \
+  --month 12 \
+  --lakehouse ./lakehouse \
+  --l2-depth-root ./external_book_depth
+```
+
+Layout esperado (um Parquet por partição, mesma convenção do lakehouse):
+
+```text
+external_book_depth/
+└── symbol=BTCUSDT/
+    └── year=2026/
+        └── month=12/
+            └── part-000.parquet
+```
+
+Colunas obrigatórias do Parquet L2:
+
+| Coluna | Tipo | Descrição |
+| --- | --- | --- |
+| `timestamp_us` | `Int64` | Instante do snapshot em microssegundos UTC |
+| `symbol` | `Utf8` | Contrato USDⓈ-M (ex.: `BTCUSDT`) |
+| `side` | `Utf8` | `BID` ou `ASK` |
+| `price` | `Float64` | Preço do nível |
+| `qty` | `Float64` | Quantidade do nível |
+
+O ETL agrega o notional dentro de ±10 bps do mid (`compute_depth_10bps`/`aggregate_depth_10bps`) e faz `join_asof` retroativo por símbolo: cada evento `bookTicker` recebe o último snapshot L2 disponível. A coluna final `depth_10bps_usdt` é a mesma consumida pelo Estágio 07, e `depth_source` registra a origem:
+
+- `L2_10BPS` — havia snapshot L2 até aquele instante;
+- `L1_PROXY` — fallback `best_bid * best_bid_qty + best_ask * best_ask_qty`.
+
+Sem `--l2-depth-root`, todas as linhas ficam em `L1_PROXY`. O `join_asof` não interpola: snapshots esparsos permanecem válidos até o próximo, então monitore a cadência da fonte L2. Uso programático:
+
+```python
+from pathlib import Path
+
+from strategy_finder.etl.binance_usdm_etl import BinanceUsdmVisionETL
+from strategy_finder.etl.book_depth import ParquetL2DepthSource
+
+etl = BinanceUsdmVisionETL(
+    Path("lakehouse"),
+    l2_depth_source=ParquetL2DepthSource(Path("external_book_depth")),
+)
+```
+
+---
+
 ## 4. Ingestor dos Benchmarks Econômicos Brasileiros (`src/strategy_finder/etl/brl_macro_etl.py`)
 
 Constrói as três séries de referência institucionais em BRL (`TESOURO_SELIC_NET_BRL`, `SELIC_EFFECTIVE_BRL` via **BCB SGS 11**, e `SELIC_TARGET_BRL` via **BCB SGS 432**), calculando o retorno líquido diário da LFT marcada a mercado com descontos reais de **custódia B3 (0,20% a.a.)** e **IR regressivo**.
@@ -540,5 +594,6 @@ class BrazilianMacroBenchmarkETL:
 * **Escrita Idempotente e Atômica:** Como `AtomicParquetWriter` grava em `.tmp_*.parquet` dentro do mesmo diretório Hive e executa `os.replace`, uma queda de energia ou interrupção de rede jamais deixa arquivos Parquet corrompidos no *lakehouse*.
 * **Compressão e Pruning Máximos:** O uso combinado de `version="2.6"`, `compression="ZSTD"`, `column_encoding={"timestamp_us": "DELTA_BINARY_PACKED"}` e `write_page_index=True` permite que o `DuckDBParquetLakehouse` salte blocos inteiros sem descompactá-los durante consultas *ASOF* de longo prazo.
 * **Linhagem Criptográfica:** Os hashes `sha256` devolvidos por `ingest_monthly_klines` e `build_and_persist_benchmarks` alimentam diretamente a árvore de Merkle gravada em `pit_dataset_snapshots.parquet_merkle_root` e `selic_benchmark_hash` no PostgreSQL.
+* **Profundidade de Livro (L2 opcional, L1 como fallback):** `depth_10bps_usdt` pode ser calculado a partir de snapshots L2 externos via `L2DepthSource` — `ParquetL2DepthSource` lê partições Hive `symbol=/year=/month=` com colunas `timestamp_us, symbol, side, price, qty` e agrega o notional dentro de ±10 bps do mid. Sem fonte L2, o ETL usa o notional L1 (`best_bid * best_bid_qty + best_ask * best_ask_qty`) e grava `depth_source = 'L1_PROXY'`; com L2, grava `depth_source = 'L2_10BPS'`. O Estágio 07 consome o valor final como limite conservador de impacto.
 
 ---

@@ -26,13 +26,13 @@ def test_allowed_transitions_succeed() -> None:
 
 def test_evidence_hash_is_order_invariant() -> None:
     o1 = StageOutcome(
-        next_state=CampaignState.STAT_VALIDATION_PASSED,
+        next_state=CampaignState.STATISTICALLY_VALIDATED,
         failure_taxonomy="NONE",
         evidence_payload={"b": 2, "a": 1},
         elapsed_compute_sec=1.0,
     )
     o2 = StageOutcome(
-        next_state=CampaignState.STAT_VALIDATION_PASSED,
+        next_state=CampaignState.STATISTICALLY_VALIDATED,
         failure_taxonomy="NONE",
         evidence_payload={"a": 1, "b": 2},
         elapsed_compute_sec=99.0,

@@ -2,36 +2,150 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from strategy_finder.domain.state_machine import CampaignState, validate_transition
+from strategy_finder.domain.state_machine import (
+    CampaignContext,
+    CampaignState,
+    StageOutcome,
+    validate_transition,
+)
+from strategy_finder.domain.taxonomy import FAILURE_UPDATE_WEIGHTS, FailureTaxonomy
 
-_BAYESIAN_UPDATE_WEIGHTS: dict[str, tuple[float, float]] = {
-    "NONE": (1.0, 0.0),
-    "COST_FRICTION_EXCEEDED": (0.0, 0.50),
-    "CAPITAL_INFEASIBLE": (0.0, 0.25),
-    "DATA_PIT_CONTAMINATION": (0.0, 0.10),
-    "INSOLVENCY_LIQUIDATION": (0.0, 0.75),
-    "LOW_DEFLATED_SHARPE": (0.0, 1.00),
-    "REGIME_INSTABILITY_HIGH_PBO": (0.15, 0.35),
-    "BOOTSTRAP_NULL_NOT_REJECTED": (0.0, 1.00),
-    "EXECUTION_FRAGILITY": (0.0, 0.50),
-    "ECON_HURDLE_NOT_MET": (0.10, 0.40),
-    "POWER_DEFICIT": (0.0, 0.10),
-    "LIVE_DRIFT_HALTED": (0.0, 0.50),
-}
+
+@dataclass(frozen=True)
+class MechanismPriorRecord:
+    """Beta-Binomial prior and cost estimates for one mechanism family."""
+
+    mechanism_family: str
+    alpha_successes: float
+    beta_failures: float
+    mean_compute_cost_sec: float
+    mean_expected_delta_r: float
 
 
 class PostgresGovernanceRepository:
-    """Transactional governance repository implementing GovernanceRepoPort & AlertPort."""
+    """Transactional governance repository (state, audit log and EVOI priors)."""
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
+
+    async def load_campaign(self, campaign_id: UUID) -> CampaignContext:
+        query = text(
+            """
+            SELECT
+                c.campaign_id,
+                c.hypothesis_id,
+                c.current_state,
+                c.initial_capital_brl,
+                c.allocated_compute_budget_sec,
+                c.consumed_compute_sec,
+                COALESCE(
+                    (
+                        SELECT l.evidence_hash
+                        FROM state_transition_log l
+                        WHERE l.campaign_id = c.campaign_id
+                        ORDER BY l.log_id DESC
+                        LIMIT 1
+                    ),
+                    repeat('0', 64)
+                ) AS last_evidence_hash
+            FROM research_campaigns c
+            WHERE c.campaign_id = :cid
+            """
+        )
+        async with self._session_factory() as session:
+            row = (await session.execute(query, {"cid": campaign_id})).mappings().first()
+            if row is None:
+                raise KeyError(f"Campaign not found: {campaign_id}")
+            return CampaignContext(
+                campaign_id=row["campaign_id"],
+                hypothesis_id=row["hypothesis_id"],
+                current_state=CampaignState(row["current_state"]),
+                last_evidence_hash=str(row["last_evidence_hash"]),
+                initial_capital_brl=float(row["initial_capital_brl"]),
+                allocated_compute_budget_sec=int(row["allocated_compute_budget_sec"]),
+                consumed_compute_sec=float(row["consumed_compute_sec"]),
+            )
+
+    async def commit_stage(
+        self,
+        campaign_id: UUID,
+        from_state: CampaignState,
+        outcome: StageOutcome,
+        actor: str,
+    ) -> CampaignContext:
+        """Atomically update campaign state and append to the immutable audit log."""
+        validate_transition(from_state, outcome.next_state)
+        async with self._session_factory() as session, session.begin():
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT campaign_id, hypothesis_id, current_state, initial_capital_brl, "
+                        "allocated_compute_budget_sec, consumed_compute_sec "
+                        "FROM research_campaigns WHERE campaign_id = :cid FOR UPDATE"
+                    ),
+                    {"cid": campaign_id},
+                )
+            ).mappings().first()
+            if row is None:
+                raise KeyError(f"Campaign not found: {campaign_id}")
+            if row["current_state"] != from_state.value:
+                raise RuntimeError(
+                    f"Concurrent state mismatch: expected {from_state.value}, "
+                    f"database {row['current_state']}"
+                )
+
+            new_consumed = float(row["consumed_compute_sec"]) + outcome.elapsed_compute_sec
+            await session.execute(
+                text(
+                    "UPDATE research_campaigns SET current_state = :to_state, "
+                    "failure_taxonomy = :tax, consumed_compute_sec = :consumed, "
+                    "updated_at = now() WHERE campaign_id = :cid"
+                ),
+                {
+                    "to_state": outcome.next_state.value,
+                    "tax": outcome.failure_taxonomy,
+                    "consumed": new_consumed,
+                    "cid": campaign_id,
+                },
+            )
+            await session.execute(
+                text(
+                    "INSERT INTO state_transition_log "
+                    "(campaign_id, from_state, to_state, actor, failure_taxonomy, "
+                    "evidence_hash, metadata) "
+                    "VALUES (:cid, :from_s, :to_s, :actor, :tax, :ehash, CAST(:meta AS jsonb)) "
+                    "ON CONFLICT (campaign_id, evidence_hash) DO NOTHING"
+                ),
+                {
+                    "cid": campaign_id,
+                    "from_s": from_state.value,
+                    "to_s": outcome.next_state.value,
+                    "actor": actor,
+                    "tax": outcome.failure_taxonomy,
+                    "ehash": outcome.evidence_hash,
+                    "meta": json.dumps(outcome.evidence_payload, default=str),
+                },
+            )
+            await self._persist_stage_artifacts(session, campaign_id, outcome)
+
+        return CampaignContext(
+            campaign_id=row["campaign_id"],
+            hypothesis_id=row["hypothesis_id"],
+            current_state=outcome.next_state,
+            last_evidence_hash=outcome.evidence_hash,
+            initial_capital_brl=float(row["initial_capital_brl"]),
+            allocated_compute_budget_sec=int(row["allocated_compute_budget_sec"]),
+            consumed_compute_sec=new_consumed,
+        )
 
     async def commit_transition(
         self,
@@ -43,76 +157,193 @@ class PostgresGovernanceRepository:
         elapsed_compute_sec: float,
         metadata: dict[str, Any],
     ) -> None:
-        validate_transition(from_state, to_state)
-        async with self._session_factory() as session, session.begin():
+        """Compatibility wrapper for callers that pass explicit transition fields."""
+        await self.commit_stage(
+            campaign_id,
+            from_state,
+            StageOutcome(
+                next_state=to_state,
+                failure_taxonomy=failure_taxonomy,
+                evidence_payload=metadata,
+                elapsed_compute_sec=elapsed_compute_sec,
+            ),
+            actor="commit_transition",
+        )
+
+    async def _persist_stage_artifacts(
+        self,
+        session: AsyncSession,
+        campaign_id: UUID,
+        outcome: StageOutcome,
+    ) -> None:
+        """Persist Stage 07/08/09 evidence into their dedicated audit tables."""
+        ev = outcome.evidence_payload
+        state = outcome.next_state
+
+        if state in (CampaignState.SIMULATION_COMPLETED, CampaignState.REJECTED_INSOLVENCY):
+            variants = ev.get("variants") or [
+                {
+                    "variant_index": int(ev.get("best_variant_index", 0)),
+                    "total_trades": int(ev.get("best_total_trades", 0)),
+                    "gross_pnl_usdt": float(ev.get("best_gross_pnl_usdt", 0.0)),
+                    "total_fees_usdt": float(ev.get("best_total_fees_usdt", 0.0)),
+                    "net_funding_usdt": float(ev.get("best_net_funding_usdt", 0.0)),
+                    "net_pnl_usdt": float(ev.get("best_net_pnl_usdt", 0.0)),
+                    "liquidation_occurred": state == CampaignState.REJECTED_INSOLVENCY,
+                    "max_margin_utilization": float(ev.get("max_margin_utilization", 0.0)),
+                    "sharpe_raw_is": float(ev.get("best_sharpe_raw_is", 0.0)),
+                    "returns_parquet_uri": str(ev.get("returns_parquet_uri", "")),
+                }
+            ]
+            statement = text(
+                "INSERT INTO simulation_runs (campaign_id, variant_index, total_trades, "
+                "gross_pnl_usdt, total_fees_usdt, net_funding_usdt, net_pnl_usdt, "
+                "liquidation_occurred, max_margin_utilization, sharpe_raw_is, "
+                "returns_parquet_uri) VALUES (:cid, :v, :trades, :gross, :fees, :funding, "
+                ":net, :liq, :util, :sharpe, :uri) "
+                "ON CONFLICT (campaign_id, variant_index) DO UPDATE SET "
+                "total_trades = EXCLUDED.total_trades, "
+                "gross_pnl_usdt = EXCLUDED.gross_pnl_usdt, "
+                "total_fees_usdt = EXCLUDED.total_fees_usdt, "
+                "net_funding_usdt = EXCLUDED.net_funding_usdt, "
+                "net_pnl_usdt = EXCLUDED.net_pnl_usdt, "
+                "liquidation_occurred = EXCLUDED.liquidation_occurred, "
+                "max_margin_utilization = EXCLUDED.max_margin_utilization, "
+                "sharpe_raw_is = EXCLUDED.sharpe_raw_is, "
+                "returns_parquet_uri = EXCLUDED.returns_parquet_uri"
+            )
+            for variant in variants:
+                await session.execute(
+                    statement,
+                    {
+                        "cid": campaign_id,
+                        "v": int(variant.get("variant_index", 0)),
+                        "trades": int(variant.get("total_trades", 0)),
+                        "gross": float(variant.get("gross_pnl_usdt", 0.0)),
+                        "fees": float(variant.get("total_fees_usdt", 0.0)),
+                        "funding": float(variant.get("net_funding_usdt", 0.0)),
+                        "net": float(variant.get("net_pnl_usdt", 0.0)),
+                        "liq": bool(variant.get("liquidation_occurred", False)),
+                        "util": float(variant.get("max_margin_utilization", 0.0)),
+                        "sharpe": float(variant.get("sharpe_raw_is", 0.0)),
+                        "uri": str(variant.get("returns_parquet_uri", "")),
+                    },
+                )
+
+        if state in (
+            CampaignState.STATISTICALLY_VALIDATED,
+            CampaignState.REJECTED_STATISTICAL,
+        ):
+            await session.execute(
+                text(
+                    "INSERT INTO statistical_validations (campaign_id, dsr, pbo, "
+                    "median_oos_sharpe, bootstrap_pvalue, passed_gate_08) "
+                    "VALUES (:cid, :dsr, :pbo, :med, :pval, :passed) "
+                    "ON CONFLICT (campaign_id) DO UPDATE SET dsr = EXCLUDED.dsr, "
+                    "pbo = EXCLUDED.pbo, median_oos_sharpe = EXCLUDED.median_oos_sharpe, "
+                    "bootstrap_pvalue = EXCLUDED.bootstrap_pvalue, "
+                    "passed_gate_08 = EXCLUDED.passed_gate_08"
+                ),
+                {
+                    "cid": campaign_id,
+                    "dsr": float(ev.get("dsr", 0.0)),
+                    "pbo": float(ev.get("pbo", 1.0)),
+                    "med": float(ev.get("median_oos_sharpe", 0.0)),
+                    "pval": float(ev.get("bootstrap_pvalue", 1.0)),
+                    "passed": state == CampaignState.STATISTICALLY_VALIDATED,
+                },
+            )
+
+        if state in (
+            CampaignState.ECONOMICALLY_QUALIFIED,
+            CampaignState.REJECTED_ECONOMIC_HURDLE,
+        ):
+            await session.execute(
+                text(
+                    "INSERT INTO economic_qualifications (campaign_id, delta_r_brl_hedged, "
+                    "required_risk_premium_period, max_drawdown_oos, passed_gate_09) "
+                    "VALUES (:cid, :delta, :required, :dd, :passed) "
+                    "ON CONFLICT (campaign_id) DO UPDATE SET "
+                    "delta_r_brl_hedged = EXCLUDED.delta_r_brl_hedged, "
+                    "required_risk_premium_period = EXCLUDED.required_risk_premium_period, "
+                    "max_drawdown_oos = EXCLUDED.max_drawdown_oos, "
+                    "passed_gate_09 = EXCLUDED.passed_gate_09"
+                ),
+                {
+                    "cid": campaign_id,
+                    "delta": float(ev.get("delta_r_brl_hedged", 0.0)),
+                    "required": float(ev.get("required_excess_period", 0.0)),
+                    "dd": float(ev.get("max_drawdown_oos", 0.0)),
+                    "passed": state == CampaignState.ECONOMICALLY_QUALIFIED,
+                },
+            )
+
+        if state in (CampaignState.ADMITTED_SHADOW, CampaignState.ADMITTED_PRODUCTION):
+            artifact_id = ev.get("artifact_id")
+            manifest_yaml = ev.get("manifest_yaml")
+            manifest_sha256 = ev.get("manifest_sha256")
+            signature_blob = ev.get("signature_blob")
+            if artifact_id and manifest_yaml and manifest_sha256 and signature_blob:
+                deployment_stage = str(
+                    ev.get("deployment_stage")
+                    or (
+                        "PRODUCTION"
+                        if state == CampaignState.ADMITTED_PRODUCTION
+                        else "SHADOW_INCUBATION"
+                    )
+                )
+                await session.execute(
+                    text(
+                        "INSERT INTO admitted_strategies "
+                        "(artifact_id, campaign_id, manifest_yaml, manifest_sha256, "
+                        "ssh_signature_blob, deployment_stage, allocated_capital_brl) "
+                        "VALUES (:aid, :cid, :yaml, :sha, :sig, :stage, :capital) "
+                        "ON CONFLICT (artifact_id) DO UPDATE SET "
+                        "manifest_yaml = EXCLUDED.manifest_yaml, "
+                        "manifest_sha256 = EXCLUDED.manifest_sha256, "
+                        "ssh_signature_blob = EXCLUDED.ssh_signature_blob, "
+                        "deployment_stage = EXCLUDED.deployment_stage, "
+                        "allocated_capital_brl = EXCLUDED.allocated_capital_brl"
+                    ),
+                    {
+                        "aid": str(artifact_id),
+                        "cid": campaign_id,
+                        "yaml": str(manifest_yaml),
+                        "sha": str(manifest_sha256),
+                        "sig": str(signature_blob),
+                        "stage": deployment_stage,
+                        "capital": float(ev.get("allocated_capital_brl", 0.0)),
+                    },
+                )
+
+    async def update_evoi_from_campaign(
+        self,
+        campaign_id: UUID,
+        terminal_state: CampaignState,
+        failure_taxonomy: str,
+    ) -> None:
+        async with self._session_factory() as session:
             row = (
                 await session.execute(
                     text(
-                        "SELECT current_state FROM research_campaigns "
-                        "WHERE campaign_id = :cid FOR UPDATE"
+                        "SELECT h.mechanism_family::text AS family, c.consumed_compute_sec, "
+                        "COALESCE(eq.delta_r_brl_hedged, 0.0) AS realized_delta_r "
+                        "FROM research_campaigns c "
+                        "JOIN hypotheses h ON c.hypothesis_id = h.hypothesis_id "
+                        "LEFT JOIN economic_qualifications eq ON c.campaign_id = eq.campaign_id "
+                        "WHERE c.campaign_id = :cid"
                     ),
-                    {"cid": str(campaign_id)},
+                    {"cid": campaign_id},
                 )
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"Campaign {campaign_id} not found")
-            if row[0] != from_state.value:
-                raise RuntimeError(
-                    f"Optimistic state mismatch: expected {from_state.value}, got {row[0]}"
-                )
-
-            await session.execute(
-                text(
-                    "UPDATE research_campaigns "
-                    "SET current_state = :to_state, failure_taxonomy = :tax, "
-                    "consumed_compute_sec = consumed_compute_sec + :elapsed, "
-                    "updated_at = now() WHERE campaign_id = :cid"
-                ),
-                {
-                    "to_state": to_state.value,
-                    "tax": failure_taxonomy,
-                    "elapsed": elapsed_compute_sec,
-                    "cid": str(campaign_id),
-                },
-            )
-            await session.execute(
-                text(
-                    "INSERT INTO state_transition_log "
-                    "(campaign_id, from_state, to_state, "
-                    "failure_taxonomy, evidence_hash, metadata) "
-                    "VALUES (:cid, :from_s, :to_s, :tax, :ehash, CAST(:meta AS jsonb)) "
-                    "ON CONFLICT (campaign_id, evidence_hash) DO NOTHING"
-                ),
-                {
-                    "cid": str(campaign_id),
-                    "from_s": from_state.value,
-                    "to_s": to_state.value,
-                    "tax": failure_taxonomy,
-                    "ehash": evidence_hash,
-                    "meta": json.dumps(metadata),
-                },
-            )
-
-    async def fetch_existing_signatures(self) -> list[dict[str, Any]]:
-        """Fetch existing hypothesis signatures for EVOI novelty/redundancy scoring."""
-        async with self._session_factory() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT code, mechanism_family::text, target_cadence, feature_signature "
-                        "FROM hypotheses"
-                    )
-                )
-            ).fetchall()
-            return [
-                {
-                    "code": r[0],
-                    "mechanism_family": r[1],
-                    "target_cadence": r[2],
-                    "feature_signature": r[3] or [],
-                }
-                for r in rows
-            ]
+            ).mappings().first()
+        if row is None:
+            return
+        await self.update_evoi_priors(
+            mechanism_family=str(row["family"]),
+            failure_taxonomy=failure_taxonomy,
+            elapsed_compute_sec=max(1.0, float(row["consumed_compute_sec"])),
+            realized_delta_r=float(row["realized_delta_r"]),
+        )
 
     async def update_evoi_priors(
         self,
@@ -121,7 +352,7 @@ class PostgresGovernanceRepository:
         elapsed_compute_sec: float,
         realized_delta_r: float | None = None,
     ) -> None:
-        d_alpha, d_beta = _BAYESIAN_UPDATE_WEIGHTS.get(failure_taxonomy, (0.0, 0.25))
+        d_alpha, d_beta = FAILURE_UPDATE_WEIGHTS[FailureTaxonomy(failure_taxonomy)]
         async with self._session_factory() as session, session.begin():
             row = (
                 await session.execute(
@@ -163,26 +394,166 @@ class PostgresGovernanceRepository:
                 },
             )
 
+    async def fetch_all_priors(self) -> dict[str, MechanismPriorRecord]:
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT mechanism_family::text, alpha, beta, mean_compute_cost_sec, "
+                        "mean_expected_delta_r FROM mechanism_knowledge_priors"
+                    )
+                )
+            ).fetchall()
+        return {
+            str(r[0]): MechanismPriorRecord(
+                mechanism_family=str(r[0]),
+                alpha_successes=float(r[1]),
+                beta_failures=float(r[2]),
+                mean_compute_cost_sec=float(r[3]),
+                mean_expected_delta_r=float(r[4]),
+            )
+            for r in rows
+        }
+
+    async def fetch_existing_signatures(self) -> list[dict[str, Any]]:
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT code, mechanism_family::text, target_cadence, feature_signature "
+                        "FROM hypotheses"
+                    )
+                )
+            ).fetchall()
+        return [
+            {
+                "code": r[0],
+                "mechanism_family": r[1],
+                "target_cadence": r[2],
+                "feature_signature": r[3] or [],
+            }
+            for r in rows
+        ]
+
+    async def register_ranked_hypotheses(self, records: list[dict[str, Any]]) -> int:
+        """Persist EVOI-ranked hypotheses, updating the priority score on conflict."""
+        if not records:
+            return 0
+        stmt = text(
+            "INSERT INTO hypotheses (code, mechanism_family, economic_rationale, "
+            "falsification_criterion, target_cadence, expected_holding_bars_min, "
+            "expected_holding_bars_max, planned_variant_count_m, evoi_priority_score, "
+            "feature_signature) VALUES (:code, :mechanism_family, :economic_rationale, "
+            ":falsification_criterion, :target_cadence, :holding_min, :holding_max, "
+            ":variant_count, :evoi_score, CAST(:features AS jsonb)) "
+            "ON CONFLICT (code) DO UPDATE SET "
+            "evoi_priority_score = EXCLUDED.evoi_priority_score"
+        )
+        payload = [
+            {
+                "code": r["code"],
+                "mechanism_family": r["mechanism_family"],
+                "economic_rationale": r["economic_rationale"],
+                "falsification_criterion": r["falsification_criterion"],
+                "target_cadence": r["target_cadence"],
+                "holding_min": int(r.get("expected_holding_bars_min", 1)),
+                "holding_max": int(r.get("expected_holding_bars_max", 1)),
+                "variant_count": int(r.get("planned_variant_count_m", 1)),
+                "evoi_score": float(r["evoi_priority_score"]),
+                "features": json.dumps(r.get("required_features", [])),
+            }
+            for r in records
+        ]
+        async with self._session_factory() as session, session.begin():
+            await session.execute(stmt, payload)
+        return len(payload)
+
+    async def register_admitted_strategy(
+        self,
+        artifact_id: str,
+        campaign_id: UUID,
+        manifest_yaml: str,
+        manifest_sha256: str,
+        ssh_signature_blob: str,
+        deployment_stage: str,
+        allocated_capital_brl: float,
+    ) -> None:
+        """Persist or update an admitted artifact for the Trader Bot to load."""
+        async with self._session_factory() as session, session.begin():
+            await session.execute(
+                text(
+                    "INSERT INTO admitted_strategies "
+                    "(artifact_id, campaign_id, manifest_yaml, manifest_sha256, "
+                    "ssh_signature_blob, deployment_stage, allocated_capital_brl) "
+                    "VALUES (:aid, :cid, :yaml, :sha, :sig, :stage, :capital) "
+                    "ON CONFLICT (artifact_id) DO UPDATE SET "
+                    "manifest_yaml = EXCLUDED.manifest_yaml, "
+                    "manifest_sha256 = EXCLUDED.manifest_sha256, "
+                    "ssh_signature_blob = EXCLUDED.ssh_signature_blob, "
+                    "deployment_stage = EXCLUDED.deployment_stage, "
+                    "allocated_capital_brl = EXCLUDED.allocated_capital_brl"
+                ),
+                {
+                    "aid": artifact_id,
+                    "cid": campaign_id,
+                    "yaml": manifest_yaml,
+                    "sha": manifest_sha256,
+                    "sig": ssh_signature_blob,
+                    "stage": deployment_stage,
+                    "capital": allocated_capital_brl,
+                },
+            )
+
     async def report_artifact_halted(
         self,
         artifact_id: str,
         reason: str,
         telemetry: dict[str, Any],
     ) -> None:
-        """Record live drift halt in state_transition_log for the associated campaign."""
+        """Record a live drift halt and retire the associated campaign."""
+        evidence = hashlib.sha256(
+            json.dumps({"artifact": artifact_id, "reason": reason}, sort_keys=True).encode()
+        ).hexdigest()
         async with self._session_factory() as session, session.begin():
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT campaign_id, deployment_stage FROM admitted_strategies "
+                        "WHERE artifact_id = :aid"
+                    ),
+                    {"aid": artifact_id},
+                )
+            ).mappings().first()
+            if row is None:
+                return
+            campaign_id = row["campaign_id"]
+            await session.execute(
+                text(
+                    "UPDATE admitted_strategies SET deployment_stage = 'RETIRED' "
+                    "WHERE artifact_id = :aid"
+                ),
+                {"aid": artifact_id},
+            )
+            await session.execute(
+                text(
+                    "UPDATE research_campaigns SET current_state = 'RETIRED_DRIFT_HALTED', "
+                    "failure_taxonomy = 'LIVE_SLIPPAGE_DRIFT', updated_at = now() "
+                    "WHERE campaign_id = :cid"
+                ),
+                {"cid": campaign_id},
+            )
             await session.execute(
                 text(
                     "INSERT INTO state_transition_log "
-                    "(campaign_id, from_state, to_state, "
-                    "failure_taxonomy, evidence_hash, metadata) "
+                    "(campaign_id, from_state, to_state, actor, failure_taxonomy, "
+                    "evidence_hash, metadata) "
                     "VALUES (:cid, '10_ADMITTED_PRODUCTION', 'RETIRED_DRIFT_HALTED', "
-                    "'LIVE_DRIFT_HALTED', :ehash, CAST(:meta AS jsonb)) "
+                    "'live_guard', 'LIVE_SLIPPAGE_DRIFT', :ehash, CAST(:meta AS jsonb)) "
                     "ON CONFLICT (campaign_id, evidence_hash) DO NOTHING"
                 ),
                 {
-                    "cid": artifact_id,
-                    "ehash": f"{artifact_id[:32]:0<64}",
-                    "meta": json.dumps({"reason": reason, "telemetry": telemetry}),
+                    "cid": campaign_id,
+                    "ehash": evidence,
+                    "meta": json.dumps({"reason": reason, "telemetry": telemetry}, default=str),
                 },
             )

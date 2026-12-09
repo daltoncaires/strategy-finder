@@ -1,0 +1,478 @@
+"""Smoke tests for the Typer CLI wiring, using CliRunner with stubbed dependencies."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+from typer.testing import CliRunner
+
+from strategy_finder.domain.state_machine import CampaignState
+from strategy_finder.orchestration import cli
+
+runner = CliRunner()
+
+CAMPAIGN_ID = "11111111-1111-1111-1111-111111111111"
+
+
+def test_help_lists_commands() -> None:
+    result = runner.invoke(cli.app, ["--help"])
+    assert result.exit_code == 0
+    for command in ("init-db", "etl-binance", "etl-brl-macro", "calibrate"):
+        assert command in result.stdout
+
+
+def test_db_url_prefers_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRATEGY_FINDER_DB_URL", "postgresql+asyncpg://x/y")
+    assert cli._db_url() == "postgresql+asyncpg://x/y"
+
+
+def test_db_url_falls_back_to_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STRATEGY_FINDER_DB_URL", raising=False)
+    assert cli._db_url().startswith("postgresql+asyncpg://")
+
+
+def test_init_db_invokes_alembic(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, str] = {}
+
+    def fake_upgrade(cfg: object, revision: str) -> None:
+        calls["revision"] = revision
+
+    monkeypatch.setattr("alembic.command.upgrade", fake_upgrade)
+    result = runner.invoke(cli.app, ["init-db"])
+    assert result.exit_code == 0
+    assert calls["revision"] == "head"
+    assert "migrated to head" in result.stdout
+
+
+class _FakeETL:
+    last: dict[str, object] = {}
+
+    def __init__(self, lakehouse: Path, l2_depth_source: object = None) -> None:
+        _FakeETL.last["lakehouse"] = lakehouse
+        _FakeETL.last["l2"] = l2_depth_source
+
+    async def ingest_month(self, symbol: str, year: int, month: int) -> list[object]:
+        _FakeETL.last["symbol"] = symbol
+        return [
+            SimpleNamespace(
+                dataset="klines_1m",
+                symbol=symbol,
+                year=year,
+                month=month,
+                row_count=7,
+                sha256="a" * 64,
+            )
+        ]
+
+
+class _FakeL2Source:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+
+def test_etl_binance_prints_partition_summary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.etl.binance_usdm_etl as etl_mod
+    import strategy_finder.etl.book_depth as depth_mod
+
+    monkeypatch.setattr(etl_mod, "BinanceUsdmVisionETL", _FakeETL)
+    monkeypatch.setattr(depth_mod, "ParquetL2DepthSource", _FakeL2Source)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "etl-binance",
+            "--symbol",
+            "BTCUSDT",
+            "--year",
+            "2026",
+            "--month",
+            "1",
+            "--lakehouse",
+            str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0
+    assert "klines_1m BTCUSDT 2026-01" in result.stdout
+    assert _FakeETL.last["l2"] is None
+
+
+def test_etl_binance_forwards_l2_depth_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.etl.binance_usdm_etl as etl_mod
+    import strategy_finder.etl.book_depth as depth_mod
+
+    monkeypatch.setattr(etl_mod, "BinanceUsdmVisionETL", _FakeETL)
+    monkeypatch.setattr(depth_mod, "ParquetL2DepthSource", _FakeL2Source)
+    l2_root = tmp_path / "l2"
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "etl-binance",
+            "--symbol",
+            "BTCUSDT",
+            "--year",
+            "2026",
+            "--month",
+            "1",
+            "--lakehouse",
+            str(tmp_path),
+            "--l2-depth-root",
+            str(l2_root),
+        ],
+    )
+    assert result.exit_code == 0
+    source = _FakeETL.last["l2"]
+    assert isinstance(source, _FakeL2Source)
+    assert source.root == l2_root
+
+
+def test_etl_brl_macro_prints_hashes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import strategy_finder.etl.brl_macro_etl as etl_mod
+
+    class _FakeMacroETL:
+        def __init__(self, lakehouse: Path) -> None:
+            self.lakehouse = lakehouse
+
+        async def build_and_persist_benchmarks(self, start: object, end: object) -> dict[str, str]:
+            return {"2026": "b" * 64}
+
+    monkeypatch.setattr(etl_mod, "BrazilianMacroBenchmarkETL", _FakeMacroETL)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "etl-brl-macro",
+            "--start",
+            "2026-01-01",
+            "--end",
+            "2026-12-31",
+            "--lakehouse",
+            str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 0
+    assert '"2026"' in result.stdout
+
+
+class _FakeEngine:
+    async def dispose(self) -> None:
+        return None
+
+
+class _FakeRunner:
+    def __init__(self, repo: object, registry: object) -> None:
+        self.repo = repo
+        self.registry = registry
+
+    async def run_campaign_until_stop(self, campaign_id: UUID) -> object:
+        return SimpleNamespace(
+            campaign_id=campaign_id,
+            current_state=SimpleNamespace(value="10_ADMITTED_SHADOW"),
+            last_evidence_hash="deadbeef",
+            consumed_compute_sec=1.5,
+        )
+
+
+def test_run_campaign_emits_context_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.orchestration.pipeline as pipeline_mod
+    import strategy_finder.orchestration.runner as runner_mod
+
+    monkeypatch.setattr(cli, "_build_deps", lambda config: object())
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (object(), _FakeEngine()))
+    monkeypatch.setattr(pipeline_mod, "build_stage_registry", lambda deps: {"x": deps})
+    monkeypatch.setattr(runner_mod, "ScientificPipelineRunner", _FakeRunner)
+
+    config = tmp_path / "config.yaml"
+    config.write_text("lakehouse_root: lakehouse\n", encoding="utf-8")
+
+    result = runner.invoke(
+        cli.app,
+        ["run-campaign", "--campaign-id", CAMPAIGN_ID, "--config", str(config)],
+    )
+    assert result.exit_code == 0
+    assert "10_ADMITTED_SHADOW" in result.stdout
+    assert "deadbeef" in result.stdout
+
+
+class _FakeSigner:
+    PRODUCTION_NAMESPACE = "strategy-finder.prod-ratification.v1"
+
+    def __init__(self, allowed_signers_file: Path) -> None:
+        self.allowed_signers_file = allowed_signers_file
+
+    def compute_canonical_sha256(self, payload: bytes) -> str:
+        return "c" * 64
+
+    def verify_manifest_signature(self, manifest_yaml: str, env: object) -> bool:
+        return True
+
+
+class _FakeRepo:
+    def __init__(self) -> None:
+        self.registered: dict[str, object] = {}
+
+    async def load_campaign(self, campaign_id: UUID) -> object:
+        return SimpleNamespace(
+            campaign_id=campaign_id,
+            current_state=CampaignState.ADMITTED_SHADOW,
+        )
+
+    async def register_admitted_strategy(self, **kwargs: object) -> None:
+        self.registered = kwargs
+
+    async def commit_stage(
+        self, campaign_id: UUID, state: object, outcome: object, actor: str
+    ) -> object:
+        return SimpleNamespace(
+            campaign_id=campaign_id,
+            current_state=outcome.next_state,
+        )
+
+
+def test_ratify_prod_promotes_shadow_campaign(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    repo = _FakeRepo()
+    monkeypatch.setattr(signer_mod, "SshManifestSigner", _FakeSigner)
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (repo, _FakeEngine()))
+
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("metadata:\n  artifact_id: art_123\n", encoding="utf-8")
+    signature = tmp_path / "signature.txt"
+    signature.write_text("ssh-signature-blob\n", encoding="utf-8")
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "ratify-prod",
+            "--campaign-id",
+            CAMPAIGN_ID,
+            "--manifest",
+            str(manifest),
+            "--signature",
+            str(signature),
+            "--identity",
+            "human@example.com",
+            "--capital-brl",
+            "250000",
+            "--allowed-signers",
+            str(tmp_path / "allowed_signers"),
+        ],
+    )
+    assert result.exit_code == 0
+    assert "10_ADMITTED_PRODUCTION" in result.stdout
+    assert repo.registered["deployment_stage"] == "PRODUCTION"
+    assert repo.registered["artifact_id"] == "art_123"
+
+
+def test_ratify_prod_rejects_bad_signature(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    class _RejectingSigner(_FakeSigner):
+        def verify_manifest_signature(self, manifest_yaml: str, env: object) -> bool:
+            return False
+
+    monkeypatch.setattr(signer_mod, "SshManifestSigner", _RejectingSigner)
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (object(), _FakeEngine()))
+
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("metadata:\n  artifact_id: art_123\n", encoding="utf-8")
+    signature = tmp_path / "signature.txt"
+    signature.write_text("bad\n", encoding="utf-8")
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "ratify-prod",
+            "--campaign-id",
+            CAMPAIGN_ID,
+            "--manifest",
+            str(manifest),
+            "--signature",
+            str(signature),
+            "--identity",
+            "human@example.com",
+            "--capital-brl",
+            "250000",
+            "--allowed-signers",
+            str(tmp_path / "allowed_signers"),
+        ],
+    )
+    assert result.exit_code != 0
+
+
+def _deps_config(tmp_path: Path) -> dict[str, object]:
+    return {
+        "lakehouse_root": str(tmp_path / "lakehouse"),
+        "manifest_path": str(tmp_path / "manifest.yaml"),
+        "cache_dir": str(tmp_path / "cache"),
+        "manifest_start_utc": "2026-01-01T00:00:00Z",
+        "manifest_end_utc": "2026-06-30T00:00:00Z",
+        "feasibility": {
+            "initial_capital_brl": 250_000.0,
+            "usd_brl_rate": 5.5,
+            "annual_hurdle_brl": 30_000.0,
+            "expected_annual_gross_return_brl": 90_000.0,
+            "max_gross_leverage": 3.0,
+            "target_concurrent_positions": 4,
+            "maker_ratio": 0.5,
+            "median_spread_bps": 1.0,
+            "bar_volatility_pct": 0.002,
+            "avg_holding_bars": 30.0,
+            "min_notional_usdt": 100.0,
+            "adv_30d_usdt": 50_000_000.0,
+        },
+        "planned_bars": 5000,
+        "dataset_merkle_root": "d" * 64,
+        "dataset_paths": [str(tmp_path / "part-000.parquet")],
+        "calibration_hash": "e" * 64,
+        "calibration_passed": True,
+        "returns_dir": str(tmp_path / "returns"),
+        "usd_brl_rate": 5.5,
+        "variant_indices": [0, 1],
+        "brackets": {
+            "BTCUSDT": [
+                {
+                    "notional_cap_usdt": None,
+                    "mmr": 0.005,
+                    "ma": 0.0,
+                    "max_leverage": 100.0,
+                }
+            ]
+        },
+        "signer_private_key": str(tmp_path / "id_ed25519"),
+        "allowed_signers": str(tmp_path / "allowed_signers"),
+        "returns_parquet": str(tmp_path / "returns.parquet"),
+        "econ": {
+            "initial_capital_brl": 250_000.0,
+            "strategy_return_usdt": 0.12,
+            "usd_brl_entry_ask": 5.5,
+            "usd_brl_exit_bid": 5.6,
+            "tesouro_selic_net_brl_return": 0.11,
+            "selic_effective_return": 0.105,
+            "sofr_return": 0.045,
+            "horizon_years": 1.0,
+            "max_drawdown_oos": 0.08,
+        },
+        "production_manifest": str(tmp_path / "prod.yaml"),
+        "stage08_best_variant_idx": 1,
+        "stage08_historical_trials": 10,
+    }
+
+
+def test_build_deps_wires_catalog_and_dataset(tmp_path: Path) -> None:
+    from strategy_finder.stages.s01_economic_intelligence import JsonLiteratureCatalog
+
+    config = _deps_config(tmp_path)
+    config["literature_catalog"] = str(tmp_path / "literature.json")
+
+    deps = cli._build_deps(config)
+
+    assert isinstance(deps.literature_source, JsonLiteratureCatalog)
+    assert deps.planned_bars == 5000
+    assert deps.dataset_merkle_root == "d" * 64
+    assert deps.dataset_paths == [tmp_path / "part-000.parquet"]
+    assert deps.min_required_bars is None
+    assert deps.stage08_best_variant_idx == 1
+    assert deps.stage08_historical_trials == 10
+    assert deps.engine._variants == [0, 1]
+    assert deps.engine._brackets["BTCUSDT"][0].maint_margin_rate == 0.005
+
+
+def test_build_deps_prefers_http_literature_source(tmp_path: Path) -> None:
+    from strategy_finder.stages.s01_economic_intelligence import HttpJsonLiteratureCatalog
+
+    config = _deps_config(tmp_path)
+    config["literature_url"] = "https://example.test/literature.json"
+
+    deps = cli._build_deps(config)
+
+    assert isinstance(deps.literature_source, HttpJsonLiteratureCatalog)
+
+
+def test_build_deps_returns_provider_requires_parquet(tmp_path: Path) -> None:
+    config = _deps_config(tmp_path)
+    config.pop("returns_parquet")
+
+    deps = cli._build_deps(config)
+
+    with pytest.raises(RuntimeError, match="returns_parquet"):
+        deps.stage08_returns_provider(None)
+
+
+def test_build_deps_returns_provider_reads_net_return(tmp_path: Path) -> None:
+    import polars as pl
+
+    config = _deps_config(tmp_path)
+    pl.DataFrame({"net_return": [0.01, -0.02, 0.03]}).write_parquet(
+        config["returns_parquet"]
+    )
+
+    deps = cli._build_deps(config)
+    array = deps.stage08_returns_provider(None)
+
+    assert array.shape == (3, 1)
+    assert array[0, 0] == pytest.approx(0.01)
+
+
+def test_make_repo_builds_repository_and_engine() -> None:
+    import asyncio
+
+    repo, engine = cli._make_repo("postgresql+asyncpg://user:pass@localhost:1/db")
+    assert repo is not None
+    asyncio.run(engine.dispose())
+
+
+def test_ratify_prod_rejects_non_shadow_campaign(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    class _WrongStateRepo(_FakeRepo):
+        async def load_campaign(self, campaign_id: UUID) -> object:
+            return SimpleNamespace(
+                campaign_id=campaign_id,
+                current_state=CampaignState.ADMITTED_PRODUCTION,
+            )
+
+    monkeypatch.setattr(signer_mod, "SshManifestSigner", _FakeSigner)
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (_WrongStateRepo(), _FakeEngine()))
+
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("metadata:\n  artifact_id: art_123\n", encoding="utf-8")
+    signature = tmp_path / "signature.txt"
+    signature.write_text("blob\n", encoding="utf-8")
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "ratify-prod",
+            "--campaign-id",
+            CAMPAIGN_ID,
+            "--manifest",
+            str(manifest),
+            "--signature",
+            str(signature),
+            "--identity",
+            "human@example.com",
+            "--capital-brl",
+            "250000",
+            "--allowed-signers",
+            str(tmp_path / "allowed_signers"),
+        ],
+    )
+    assert result.exit_code != 0
+    assert "10_ADMITTED_SHADOW" in result.output

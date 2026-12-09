@@ -1,74 +1,279 @@
-"""Point-in-Time ETL for Binance USD-M Futures (klines, funding, book_ticker, metrics)."""
+"""Point-in-Time ETL for Binance USD-M Futures from data.binance.vision."""
 
 from __future__ import annotations
 
+import io
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import polars as pl
+import structlog
 
+from strategy_finder.etl.book_depth import L2DepthSource, enrich_book_ticker_depth
 from strategy_finder.etl.lakehouse_writer import AtomicParquetWriter
+
+logger = structlog.get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class PartitionManifestRecord:
+    """Lineage record for one ingested Parquet partition."""
+
+    dataset: str
+    symbol: str
+    year: int
+    month: int
+    parquet_path: str
+    sha256: str
+    row_count: int
 
 
 class BinanceUsdmVisionETL:
-    """Transforms raw Binance Vision CSVs into Hive-partitioned PiT Parquet."""
+    """Downloads Binance Vision monthly archives and writes PiT Parquet partitions."""
 
-    def __init__(self, lakehouse_root: Path) -> None:
+    BASE_VISION_URL = "https://data.binance.vision/data/futures/um/monthly"
+
+    def __init__(
+        self,
+        lakehouse_root: Path,
+        http_timeout_sec: float = 60.0,
+        l2_depth_source: L2DepthSource | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.root = lakehouse_root / "curated_pit" / "exchange=binance_usdm"
+        self._timeout = http_timeout_sec
+        self._l2_depth_source = l2_depth_source
+        self._transport = http_transport
 
     def _partition_path(self, dataset: str, symbol: str, year: int, month: int) -> Path:
         return (
             self.root
             / f"dataset={dataset}"
             / f"symbol={symbol}"
-            / f"year={year}"
+            / f"year={year:04d}"
             / f"month={month:02d}"
             / "part-000.parquet"
         )
 
-    def ingest_monthly_klines(
-        self, df_raw: pl.DataFrame, symbol: str, year: int, month: int
-    ) -> str:
-        """Ingest 1m klines with PiT stamp close_time_us + 50_000."""
-        df = df_raw.with_columns(
-            (pl.col("open_time").cast(pl.Int64) * 1000).alias("timestamp_us"),
-            (pl.col("close_time").cast(pl.Int64) * 1000 + 50_000).alias("available_at_us"),
-        )
-        return AtomicParquetWriter.write_sorted(
-            df, self._partition_path("klines_1m", symbol, year, month)
+    async def ingest_month(
+        self, symbol: str, year: int, month: int
+    ) -> list[PartitionManifestRecord]:
+        """Ingest every dataset required by the PiT panel for one symbol-month."""
+        return [
+            await self.ingest_monthly_klines(symbol, year, month, is_mark_price=False),
+            await self.ingest_monthly_klines(symbol, year, month, is_mark_price=True),
+            await self.ingest_monthly_funding(symbol, year, month),
+            await self.ingest_monthly_book_ticker(symbol, year, month),
+            await self.ingest_monthly_metrics(symbol, year, month),
+        ]
+
+    async def ingest_monthly_klines(
+        self,
+        symbol: str,
+        year: int,
+        month: int,
+        is_mark_price: bool = False,
+    ) -> PartitionManifestRecord:
+        ym = f"{year:04d}-{month:02d}"
+        folder = "markPriceKlines" if is_mark_price else "klines"
+        dataset = "mark_index_1m" if is_mark_price else "klines_1m"
+        url = f"{self.BASE_VISION_URL}/{folder}/{symbol}/1m/{symbol}-1m-{ym}.zip"
+        raw_csv = await self._download_and_extract_csv(url)
+
+        has_header = "open_time" in raw_csv.split(b"\n", 1)[0].decode("utf-8", "ignore")
+        columns = [
+            "open_time_ms",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "close_time_ms",
+            "quote_volume",
+            "trade_count",
+            "taker_buy_base_vol",
+            "taker_buy_quote_vol",
+            "ignore",
+        ]
+        df = pl.read_csv(
+            io.BytesIO(raw_csv),
+            has_header=has_header,
+            new_columns=columns,
+            schema_overrides={
+                "open_time_ms": pl.Int64,
+                "close_time_ms": pl.Int64,
+                "open": pl.Float64,
+                "high": pl.Float64,
+                "low": pl.Float64,
+                "close": pl.Float64,
+                "volume": pl.Float64,
+                "quote_volume": pl.Float64,
+                "trade_count": pl.Int64,
+            },
         )
 
-    def ingest_monthly_funding(
-        self, df_raw: pl.DataFrame, symbol: str, year: int, month: int
-    ) -> str:
-        """Ingest 8h funding rates with PiT stamp funding_time_us + 100_000."""
-        df = df_raw.with_columns(
-            (pl.col("calc_time").cast(pl.Int64) * 1000).alias("timestamp_us"),
-            (pl.col("calc_time").cast(pl.Int64) * 1000 + 100_000).alias("available_at_us"),
+        if is_mark_price:
+            normalized = df.select(
+                (pl.col("close_time_ms") * 1_000).alias("timestamp_us"),
+                (pl.col("close_time_ms") * 1_000 + 50_000).alias("available_at_us"),
+                pl.lit(symbol).alias("symbol"),
+                pl.col("close").alias("mark_price"),
+                pl.col("high").alias("mark_high"),
+                pl.col("low").alias("mark_low"),
+            )
+        else:
+            normalized = df.select(
+                (pl.col("close_time_ms") * 1_000).alias("timestamp_us"),
+                (pl.col("close_time_ms") * 1_000 + 50_000).alias("available_at_us"),
+                pl.lit(symbol).alias("symbol"),
+                pl.col("open"),
+                pl.col("high"),
+                pl.col("low"),
+                pl.col("close"),
+                pl.col("volume"),
+                pl.col("quote_volume"),
+                pl.col("trade_count").cast(pl.Int32),
+            )
+
+        return self._persist(normalized, dataset, symbol, year, month)
+
+    async def ingest_monthly_funding(
+        self, symbol: str, year: int, month: int
+    ) -> PartitionManifestRecord:
+        ym = f"{year:04d}-{month:02d}"
+        url = f"{self.BASE_VISION_URL}/fundingRate/{symbol}/{symbol}-fundingRate-{ym}.zip"
+        raw_csv = await self._download_and_extract_csv(url)
+        has_header = "calc_time" in raw_csv.split(b"\n", 1)[0].decode("utf-8", "ignore")
+        df = pl.read_csv(
+            io.BytesIO(raw_csv),
+            has_header=has_header,
+            new_columns=["calc_time_ms", "funding_interval_hours", "last_funding_rate"],
+            schema_overrides={
+                "calc_time_ms": pl.Int64,
+                "funding_interval_hours": pl.Int32,
+                "last_funding_rate": pl.Float64,
+            },
         )
-        return AtomicParquetWriter.write_sorted(
-            df, self._partition_path("funding", symbol, year, month)
+        normalized = df.select(
+            (pl.col("calc_time_ms") * 1_000).alias("timestamp_us"),
+            (pl.col("calc_time_ms") * 1_000).alias("funding_timestamp_us"),
+            (pl.col("calc_time_ms") * 1_000 + 100_000).alias("available_at_us"),
+            pl.lit(symbol).alias("symbol"),
+            pl.col("funding_interval_hours").cast(pl.Int8),
+            pl.col("last_funding_rate"),
+        )
+        return self._persist(normalized, "funding", symbol, year, month)
+
+    async def ingest_monthly_book_ticker(
+        self, symbol: str, year: int, month: int
+    ) -> PartitionManifestRecord:
+        ym = f"{year:04d}-{month:02d}"
+        url = f"{self.BASE_VISION_URL}/bookTicker/{symbol}/{symbol}-bookTicker-{ym}.zip"
+        raw_csv = await self._download_and_extract_csv(url)
+        has_header = "best_bid_price" in raw_csv.split(b"\n", 1)[0].decode("utf-8", "ignore")
+        df = pl.read_csv(
+            io.BytesIO(raw_csv),
+            has_header=has_header,
+            new_columns=[
+                "update_id",
+                "best_bid_price",
+                "best_bid_qty",
+                "best_ask_price",
+                "best_ask_qty",
+                "transaction_time_ms",
+                "event_time_ms",
+            ],
+            schema_overrides={
+                "update_id": pl.Int64,
+                "best_bid_price": pl.Float64,
+                "best_bid_qty": pl.Float64,
+                "best_ask_price": pl.Float64,
+                "best_ask_qty": pl.Float64,
+                "transaction_time_ms": pl.Int64,
+                "event_time_ms": pl.Int64,
+            },
+        )
+        normalized = df.select(
+            (pl.col("transaction_time_ms") * 1_000).alias("timestamp_us"),
+            (pl.col("transaction_time_ms") * 1_000 + 50_000).alias("available_at_us"),
+            pl.lit(symbol).alias("symbol"),
+            pl.col("best_bid_price").alias("best_bid"),
+            pl.col("best_ask_price").alias("best_ask"),
+            # L1 notional proxy for the 10 bps depth (L2 depth is not in Vision archives).
+            (
+                pl.col("best_bid_price") * pl.col("best_bid_qty")
+                + pl.col("best_ask_price") * pl.col("best_ask_qty")
+            ).alias("depth_10bps_usdt"),
+        )
+        l2_levels = (
+            self._l2_depth_source.load_levels(symbol, year, month)
+            if self._l2_depth_source is not None
+            else None
+        )
+        normalized = enrich_book_ticker_depth(normalized, l2_levels)
+        return self._persist(normalized, "book_ticker", symbol, year, month)
+
+    async def ingest_monthly_metrics(
+        self, symbol: str, year: int, month: int
+    ) -> PartitionManifestRecord:
+        ym = f"{year:04d}-{month:02d}"
+        url = f"{self.BASE_VISION_URL}/metrics/{symbol}/{symbol}-metrics-{ym}.zip"
+        raw_csv = await self._download_and_extract_csv(url)
+        df = pl.read_csv(io.BytesIO(raw_csv), has_header=True, infer_schema_length=1000)
+        create_col = "create_time" if "create_time" in df.columns else df.columns[0]
+        oi_col = (
+            "sum_open_interest_value"
+            if "sum_open_interest_value" in df.columns
+            else "sum_open_interest"
+        )
+        normalized = df.select(
+            (pl.col(create_col).cast(pl.Int64) * 1_000).alias("timestamp_us"),
+            (pl.col(create_col).cast(pl.Int64) * 1_000 + 2_000_000).alias("available_at_us"),
+            pl.lit(symbol).alias("symbol"),
+            pl.col(oi_col).cast(pl.Float64).alias("open_interest_usdt"),
+        )
+        return self._persist(normalized, "metrics", symbol, year, month)
+
+    def _persist(
+        self,
+        df: pl.DataFrame,
+        dataset: str,
+        symbol: str,
+        year: int,
+        month: int,
+    ) -> PartitionManifestRecord:
+        target = self._partition_path(dataset, symbol, year, month)
+        sha256 = AtomicParquetWriter.write_sorted(df, target)
+        logger.info(
+            "binance_partition_ingested",
+            dataset=dataset,
+            symbol=symbol,
+            period=f"{year:04d}-{month:02d}",
+            rows=df.height,
+            sha256=sha256[:12],
+        )
+        return PartitionManifestRecord(
+            dataset=dataset,
+            symbol=symbol,
+            year=year,
+            month=month,
+            parquet_path=str(target),
+            sha256=sha256,
+            row_count=df.height,
         )
 
-    def ingest_monthly_book_ticker(
-        self, df_raw: pl.DataFrame, symbol: str, year: int, month: int
-    ) -> str:
-        """Ingest L1 book_ticker snapshots with PiT stamp transaction_time_us + 50_000."""
-        df = df_raw.with_columns(
-            (pl.col("transaction_time").cast(pl.Int64) * 1000).alias("timestamp_us"),
-            (pl.col("transaction_time").cast(pl.Int64) * 1000 + 50_000).alias("available_at_us"),
-        )
-        return AtomicParquetWriter.write_sorted(
-            df, self._partition_path("book_ticker", symbol, year, month)
-        )
-
-    def ingest_monthly_metrics(
-        self, df_raw: pl.DataFrame, symbol: str, year: int, month: int
-    ) -> str:
-        """Ingest 5m Open Interest & taker metrics with PiT stamp create_time_us + 2_000_000."""
-        df = df_raw.with_columns(
-            (pl.col("create_time").cast(pl.Int64) * 1000).alias("timestamp_us"),
-            (pl.col("create_time").cast(pl.Int64) * 1000 + 2_000_000).alias("available_at_us"),
-        )
-        return AtomicParquetWriter.write_sorted(
-            df, self._partition_path("metrics", symbol, year, month)
-        )
+    async def _download_and_extract_csv(self, url: str) -> bytes:
+        async with httpx.AsyncClient(
+            timeout=self._timeout,
+            follow_redirects=True,
+            transport=self._transport,
+        ) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            csv_names = [n for n in zf.namelist() if n.endswith(".csv")]
+            if not csv_names:
+                raise RuntimeError(f"ZIP archive has no CSV: {url}")
+            return zf.read(csv_names[0])

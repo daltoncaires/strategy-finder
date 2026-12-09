@@ -8,9 +8,10 @@ from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.stats import kurtosis, norm, skew
+from scipy.stats import norm
 
 from strategy_finder.domain.state_machine import CampaignState, StageOutcome
+from strategy_finder.domain.taxonomy import FailureTaxonomy
 
 EULER_MASCHERONI = 0.5772156649015329
 
@@ -59,29 +60,38 @@ def compute_deflated_sharpe_ratio(
     returns: NDArray[np.float64],
     k_eff: float,
     historical_independent_trials: int = 0,
-    ann_factor: float = 252.0,
 ) -> float:
-    """Compute Deflated Sharpe Ratio (DSR) per Bailey & Lopez de Prado."""
+    """Deflated Sharpe Ratio with the skew/kurtosis-adjusted variance of docs/04.
+
+    ``V[SR] = (1 - g3*SR + ((g4 - 1)/4)*SR^2) / (T - 1)`` drives both the
+    expected maximum under the null (``SR0``) and the z-statistic, so the
+    non-normal tail correction applies consistently to the benchmark and test.
+    """
     n = len(returns)
     if n < 10:
         return 0.0
-    sr = _annualized_sharpe(returns, ann_factor) / math.sqrt(ann_factor)
+    std = float(np.std(returns, ddof=1))
+    if std <= 1e-12:
+        return 0.0
+    sr = float(np.mean(returns) / std)
     total_trials = max(1.0, k_eff + float(historical_independent_trials))
+
+    g3 = float(np.mean(((returns - np.mean(returns)) / std) ** 3))
+    g4 = float(np.mean(((returns - np.mean(returns)) / std) ** 4))
+    sr_var = max(
+        1e-12,
+        (1.0 - g3 * sr + ((g4 - 1.0) / 4.0) * (sr**2)) / (n - 1),
+    )
+    sr_std = math.sqrt(sr_var)
 
     if total_trials <= 1.0:
         sr0 = 0.0
     else:
         z1 = norm.ppf(1.0 - 1.0 / total_trials)
         z2 = norm.ppf(1.0 - 1.0 / (total_trials * math.e))
-        # Expected maximum Sharpe under null
-        sr0_std = 1.0 / math.sqrt(max(1, n - 1))
-        sr0 = sr0_std * ((1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2)
+        sr0 = sr_std * ((1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2)
 
-    g3 = float(skew(returns, bias=False))
-    g4 = float(kurtosis(returns, fisher=True, bias=False)) + 3.0
-    denom_inner = max(1e-12, 1.0 - g3 * sr + ((g4 - 1.0) / 4.0) * (sr**2))
-    z_stat = (sr - sr0) * math.sqrt(max(1, n - 1)) / math.sqrt(denom_inner)
-    return float(norm.cdf(z_stat))
+    return float(norm.cdf((sr - sr0) / sr_std))
 
 
 def compute_cpcv_pbo(
@@ -201,13 +211,12 @@ class Stage08ScientificValidation:
             best_ret,
             k_eff=k_eff,
             historical_independent_trials=historical_independent_trials,
-            ann_factor=self.config.annualization_factor,
         )
 
         if dsr < self.config.min_dsr:
             return StageOutcome(
-                next_state=CampaignState.REJECTED_STATISTICAL_NOISE,
-                failure_taxonomy="LOW_DEFLATED_SHARPE",
+                next_state=CampaignState.REJECTED_STATISTICAL,
+                failure_taxonomy=FailureTaxonomy.LOW_DEFLATED_SHARPE,
                 evidence_payload={"dsr": dsr, "k_eff": k_eff},
             )
 
@@ -225,8 +234,8 @@ class Stage08ScientificValidation:
             or (variant_returns.shape[1] >= 2 and is_oos_slope <= 0.0)
         ):
             return StageOutcome(
-                next_state=CampaignState.REJECTED_STATISTICAL_NOISE,
-                failure_taxonomy="REGIME_INSTABILITY_HIGH_PBO",
+                next_state=CampaignState.REJECTED_STATISTICAL,
+                failure_taxonomy=FailureTaxonomy.HIGH_OVERFITTING_PBO,
                 evidence_payload={
                     "dsr": dsr,
                     "pbo": pbo,
@@ -242,8 +251,8 @@ class Stage08ScientificValidation:
         )
         if p_val >= self.config.max_bootstrap_pvalue:
             return StageOutcome(
-                next_state=CampaignState.REJECTED_STATISTICAL_NOISE,
-                failure_taxonomy="BOOTSTRAP_NULL_NOT_REJECTED",
+                next_state=CampaignState.REJECTED_STATISTICAL,
+                failure_taxonomy=FailureTaxonomy.BOOTSTRAP_NULL_NOT_REJECTED,
                 evidence_payload={"dsr": dsr, "pbo": pbo, "bootstrap_pvalue": p_val},
             )
 
@@ -252,8 +261,8 @@ class Stage08ScientificValidation:
             and perturbed_oos_sharpe < self.config.min_perturbed_sharpe
         ):
             return StageOutcome(
-                next_state=CampaignState.REJECTED_STATISTICAL_NOISE,
-                failure_taxonomy="EXECUTION_FRAGILITY",
+                next_state=CampaignState.REJECTED_STATISTICAL,
+                failure_taxonomy=FailureTaxonomy.EXECUTION_FRAGILITY,
                 evidence_payload={
                     "dsr": dsr,
                     "pbo": pbo,
@@ -263,8 +272,8 @@ class Stage08ScientificValidation:
             )
 
         return StageOutcome(
-            next_state=CampaignState.STAT_VALIDATION_PASSED,
-            failure_taxonomy="NONE",
+            next_state=CampaignState.STATISTICALLY_VALIDATED,
+            failure_taxonomy=FailureTaxonomy.NONE,
             evidence_payload={
                 "dsr": dsr,
                 "k_eff": k_eff,

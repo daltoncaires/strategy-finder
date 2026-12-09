@@ -24,3 +24,18 @@ build/
 # IDE
 .vscode/
 .idea/
+
+# Test / coverage artifacts
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.hypothesis/
+
+# Local runtime artifacts (ETL outputs, campaign caches, DB bind mount)
+/lakehouse/
+/cache/
+/returns/
+/calibration_out/
+/pgdata/
+*.log

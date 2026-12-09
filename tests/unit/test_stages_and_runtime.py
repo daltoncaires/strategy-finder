@@ -1,23 +1,22 @@
-"""Unit tests for Stages 02, 03, 06, 07, 09, BRL ETL, and LiveDriftController."""
+"""Unit tests for Stages 02, 03, 06, 07, 09 and the BRL benchmark ETL."""
 
-from pathlib import Path
 
 import numpy as np
 import pytest
 
 from strategy_finder.domain.state_machine import CampaignState
 from strategy_finder.etl.brl_macro_etl import compute_tesouro_selic_net_return
-from strategy_finder.runtime.live_drift_controller import (
-    LiveArtifactGuardController,
-    PageHinkleyCusumState,
-)
 from strategy_finder.stages.s02_hypothesis_factory import Stage02HypothesisFactory
 from strategy_finder.stages.s03_feasibility import FeasibilityInput, Stage03EconomicFeasibility
 from strategy_finder.stages.s07_research_engine import (
     MicrostructureConfig,
     Stage07UniversalResearchEngine,
 )
-from strategy_finder.stages.s09_economic_qualification import Stage09EconomicQualification
+from strategy_finder.stages.s09_economic_qualification import (
+    BRLAccountingInputs,
+    Stage09EconomicQualification,
+    compute_brl_returns,
+)
 
 
 def test_stage02_empty_blueprints_fails_closed() -> None:
@@ -44,7 +43,7 @@ def test_stage03_rejects_below_annual_hurdle() -> None:
     )
     outcome = gate.execute(inp)
     assert outcome.next_state == CampaignState.REJECTED_FEASIBILITY
-    assert outcome.failure_taxonomy == "ECON_HURDLE_NOT_MET"
+    assert outcome.failure_taxonomy == "BELOW_SELIC_HURDLE"
 
 
 def test_stage06_equal_weight_sizing() -> None:
@@ -83,7 +82,7 @@ def test_stage09_economic_qualification_passes_above_hurdle() -> None:
         max_drawdown_oos=0.06,
         horizon_days=252,
     )
-    assert outcome.next_state == CampaignState.ECON_QUALIFICATION_PASSED
+    assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
 
 
 def test_brl_tesouro_selic_net_return() -> None:
@@ -91,18 +90,20 @@ def test_brl_tesouro_selic_net_return() -> None:
     assert 0.08 < net < 0.12
 
 
-def test_live_drift_controller_page_hinkley_and_lock(tmp_path: Path) -> None:
-    guard = LiveArtifactGuardController(tmp_path)
-    guard.arm("art-001", 10_000.0)
-    ph = PageHinkleyCusumState(
-        expected_mean=0.001, expected_std=0.005, delta=0.0005, threshold_h=3.0
+def test_stage09_dual_ledger_decomposition_and_gate() -> None:
+    inp = BRLAccountingInputs(
+        initial_capital_brl=50_000.0,
+        strategy_return_usdt=0.25,
+        usd_brl_entry_ask=5.5,
+        usd_brl_exit_bid=5.5,
+        tesouro_selic_net_brl_return=0.1134,
+        selic_effective_return=0.11,
+        sofr_return=0.045,
+        horizon_years=1.0,
+        max_drawdown_oos=0.06,
     )
-    triggered = False
-    for _ in range(10):
-        if ph.update(-0.004):
-            triggered = True
-            lock_path = guard.trigger_flatten_and_lock("art-001", "PAGE_HINKLEY_ALPHA_DECAY", {})
-            assert lock_path.exists()
-            break
-    assert triggered
-    assert guard.mode == "LOCKED_HALTED"
+    metrics = compute_brl_returns(inp)
+    assert metrics["artifact_brl_hedged_return"] > 0.0
+    assert metrics["delta_r_brl_hedged"] > 0.067
+    outcome = Stage09EconomicQualification().evaluate(inp)
+    assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED

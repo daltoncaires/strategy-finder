@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://strategy-finder.local/schemas/strategy_manifest.v1.schema.json",
+  "title": "StrategyManifest v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema_version", "metadata", "feature_dag", "signal_and_sizing"],
+  "properties": {
+    "schema_version": {"const": "strategy_manifest.v1"},
+    "metadata": {
+      "type": "object",
+      "required": ["artifact_id", "hypothesis_id", "campaign_id", "lifecycle_state"],
+      "properties": {
+        "artifact_id": {"type": "string", "minLength": 1},
+        "hypothesis_id": {"type": "string"},
+        "campaign_id": {"type": "string"},
+        "lifecycle_state": {
+          "enum": ["CANDIDATE", "SHADOW_INCUBATION", "PRODUCTION", "RETIRED"]
+        },
+        "created_at_utc": {"type": "string", "format": "date-time"},
+        "validation_proofs": {
+          "type": "object",
+          "properties": {
+            "oos_sharpe": {"type": "number"},
+            "deflated_sharpe_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+            "pbo_probability": {"type": "number", "minimum": 0, "maximum": 1},
+            "delta_r_brl_annualized": {"type": "number"},
+            "max_drawdown_oos": {"type": "number", "minimum": 0, "maximum": 1},
+            "dataset_merkle_root": {"type": "string"}
+          }
+        },
+        "signature": {
+          "type": "object",
+          "properties": {
+            "algorithm": {"type": "string"},
+            "signer": {"type": "string"},
+            "payload_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "sig_blob": {"type": "string"}
+          }
+        }
+      }
+    },
+    "universe_and_clock": {
+      "type": "object",
+      "properties": {
+        "exchange": {"const": "BINANCE_USDM"},
+        "margin_asset": {"type": "string"},
+        "base_cadence": {"enum": ["1m", "5m", "15m", "1h", "4h"]},
+        "decision_offset_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
+        "max_data_staleness_ms": {"type": "integer", "minimum": 0},
+        "universe_selector": {"type": "object"}
+      }
+    },
+    "feature_dag": {
+      "type": "object",
+      "required": ["warmup_bars", "nodes"],
+      "properties": {
+        "warmup_bars": {"type": "integer", "minimum": 1},
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "op", "inputs"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+              "op": {
+                "enum": [
+                  "LOG_RETURN",
+                  "PCT_CHANGE",
+                  "ROLLING_STD",
+                  "ROLLING_ZSCORE",
+                  "EMA",
+                  "BOOK_SPREAD_BPS"
+                ]
+              },
+              "inputs": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": {"type": "string"}
+              },
+              "params": {
+                "type": "object",
+                "properties": {
+                  "lag": {"type": "integer", "minimum": 1},
+                  "window": {"type": "integer", "minimum": 2},
+                  "min_periods": {"type": "integer", "minimum": 1},
+                  "annualize_factor": {"type": "number", "minimum": 0}
+                },
+                "additionalProperties": false
+              },
+              "dtype": {"enum": ["float32", "float64"]}
+            }
+          }
+        }
+      }
+    },
+    "signal_and_sizing": {
+      "type": "object",
+      "required": [
+        "entry_long_expr",
+        "entry_short_expr",
+        "exit_long_expr",
+        "exit_short_expr",
+        "sizing"
+      ],
+      "properties": {
+        "entry_long_expr": {"type": "string"},
+        "entry_short_expr": {"type": "string"},
+        "exit_long_expr": {"type": "string"},
+        "exit_short_expr": {"type": "string"},
+        "sizing": {
+          "type": "object",
+          "required": ["method"],
+          "properties": {
+            "method": {"enum": ["INVERSE_VOLATILITY_TARGET", "EQUAL_WEIGHT"]},
+            "target_annual_vol": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            "vol_input_node": {"type": "string"},
+            "max_weight_per_asset": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            "max_gross_leverage": {"type": "number", "exclusiveMinimum": 0, "maximum": 5},
+            "min_notional_buffer_mult": {"type": "number", "minimum": 1}
+          }
+        }
+      }
+    },
+    "execution_policy": {"type": "object"},
+    "risk_and_killswitch": {
+      "type": "object",
+      "properties": {
+        "hard_limits": {"type": "object"},
+        "statistical_drift_monitors": {"type": "array"}
+      }
+    },
+    "parity_verification": {
+      "type": "object",
+      "properties": {
+        "tolerance_atol": {"type": "number", "exclusiveMinimum": 0},
+        "test_cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["timestamp_utc", "symbol", "expected_target_weight"],
+            "properties": {
+              "timestamp_utc": {"type": "string", "format": "date-time"},
+              "symbol": {"type": "string"},
+              "expected_nodes": {"type": "object"},
+              "expected_signal": {"enum": ["LONG", "SHORT", "FLAT"]},
+              "expected_target_weight": {"type": "number"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

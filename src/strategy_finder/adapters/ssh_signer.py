@@ -1,20 +1,47 @@
-"""Ed25519 SSH signing and verification for StrategyManifest v1."""
+"""Ed25519 SSH signing and verification for StrategyManifest v1 and ratifications."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 
+class CryptographicSignatureError(RuntimeError):
+    """Failure while producing or verifying an SSH Ed25519 signature."""
+
+
+@dataclass(frozen=True)
+class SignedManifestEnvelope:
+    """Immutable signed envelope binding a manifest hash to a namespace."""
+
+    payload_sha256: str
+    signer_identity: str
+    namespace: str
+    signature_blob: str
+
+
 class SshManifestSigner:
-    """Signs and verifies canonical JSON payloads via ssh-keygen -Y."""
+    """Signs/verifies manifest bytes via ``ssh-keygen -Y sign|verify`` (Ed25519)."""
 
     COMPILER_NAMESPACE = "strategy-finder.manifest.v1"
-    PROD_RATIFICATION_NAMESPACE = "strategy-finder.prod-ratification.v1"
+    PRODUCTION_NAMESPACE = "strategy-finder.prod-ratification.v1"
+    PROD_RATIFICATION_NAMESPACE = PRODUCTION_NAMESPACE  # backward-compatible alias
+
+    def __init__(
+        self,
+        private_key_path: Path | None = None,
+        allowed_signers_file: Path | None = None,
+    ) -> None:
+        self._priv_key = private_key_path.resolve() if private_key_path else None
+        self._allowed_signers = (
+            allowed_signers_file.resolve() if allowed_signers_file else None
+        )
 
     @staticmethod
     def canonical_sha256(payload: dict[str, Any]) -> str:
@@ -22,64 +49,92 @@ class SshManifestSigner:
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def sign_payload(payload_hash: str, private_key_path: Path, namespace: str) -> str:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
-            tf.write(payload_hash)
-            tmp_path = Path(tf.name)
-        try:
-            subprocess.run(
+    def compute_canonical_sha256(manifest_yaml_bytes: bytes) -> str:
+        return hashlib.sha256(manifest_yaml_bytes).hexdigest()
+
+    def sign_manifest(
+        self,
+        manifest_yaml: str,
+        signer_identity: str = "strategy-finder-compiler@local",
+        namespace: str = COMPILER_NAMESPACE,
+    ) -> SignedManifestEnvelope:
+        """Sign the canonical UTF-8 manifest bytes and return the envelope."""
+        if self._priv_key is None or not self._priv_key.exists():
+            raise CryptographicSignatureError(
+                f"Private SSH key missing or inaccessible: {self._priv_key}"
+            )
+
+        payload_bytes = manifest_yaml.encode("utf-8")
+        digest = self.compute_canonical_sha256(payload_bytes)
+
+        with tempfile.TemporaryDirectory(prefix="sf_ssh_sign_") as tmp:
+            payload_file = Path(tmp) / "manifest.yaml"
+            payload_file.write_bytes(payload_bytes)
+            proc = subprocess.run(
                 [
                     "ssh-keygen",
                     "-Y",
                     "sign",
                     "-f",
-                    str(private_key_path),
+                    str(self._priv_key),
                     "-n",
                     namespace,
-                    str(tmp_path),
+                    str(payload_file),
                 ],
-                check=True,
                 capture_output=True,
                 text=True,
+                check=False,
                 timeout=10,
             )
-            sig_path = tmp_path.with_suffix(tmp_path.suffix + ".sig")
-            return sig_path.read_text(encoding="utf-8")
-        finally:
-            tmp_path.unlink(missing_ok=True)
-            tmp_path.with_suffix(tmp_path.suffix + ".sig").unlink(missing_ok=True)
+            sig_file = payload_file.with_name(payload_file.name + ".sig")
+            if proc.returncode != 0 or not sig_file.exists():
+                raise CryptographicSignatureError(
+                    f"ssh-keygen -Y sign failed: {proc.stderr.strip()}"
+                )
+            sig_blob = sig_file.read_text(encoding="utf-8").strip()
 
-    @staticmethod
-    def verify_payload(
-        payload_hash: str,
-        signature_blob: str,
-        allowed_signers_path: Path,
-        signer_identity: str,
-        namespace: str,
+        return SignedManifestEnvelope(
+            payload_sha256=digest,
+            signer_identity=signer_identity,
+            namespace=namespace,
+            signature_blob=sig_blob,
+        )
+
+    def verify_manifest_signature(
+        self,
+        manifest_yaml: str,
+        envelope: SignedManifestEnvelope,
     ) -> bool:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as sig_f:
-            sig_f.write(signature_blob)
-            sig_path = Path(sig_f.name)
-        try:
-            res = subprocess.run(
+        """Return True only if both the SHA-256 digest and the SSH signature match."""
+        if self._allowed_signers is None or not self._allowed_signers.exists():
+            raise CryptographicSignatureError(
+                f"allowed_signers file not configured: {self._allowed_signers}"
+            )
+
+        payload_bytes = manifest_yaml.encode("utf-8")
+        if self.compute_canonical_sha256(payload_bytes) != envelope.payload_sha256:
+            return False
+
+        with tempfile.TemporaryDirectory(prefix="sf_ssh_verify_") as tmp:
+            sig_file = Path(tmp) / "manifest.yaml.sig"
+            sig_file.write_text(envelope.signature_blob + os.linesep, encoding="utf-8")
+            proc = subprocess.run(
                 [
                     "ssh-keygen",
                     "-Y",
                     "verify",
                     "-f",
-                    str(allowed_signers_path),
+                    str(self._allowed_signers),
                     "-I",
-                    signer_identity,
+                    envelope.signer_identity,
                     "-n",
-                    namespace,
+                    envelope.namespace,
                     "-s",
-                    str(sig_path),
+                    str(sig_file),
                 ],
-                input=payload_hash,
+                input=payload_bytes,
                 capture_output=True,
-                text=True,
+                check=False,
                 timeout=10,
             )
-            return res.returncode == 0
-        finally:
-            sig_path.unlink(missing_ok=True)
+            return proc.returncode == 0

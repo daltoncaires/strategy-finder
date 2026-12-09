@@ -19,7 +19,6 @@ CREATE TYPE mechanism_family_enum AS ENUM (
     'CROSS_SECTIONAL_MOMENTUM',
     'ORDERBOOK_IMBALANCE'
 );
-
 CREATE TYPE campaign_state_enum AS ENUM (
     '01_INTELLIGENCE_DRAFT',
     '02_HYPOTHESIS_FORMULATED',
@@ -53,7 +52,10 @@ CREATE TYPE failure_taxonomy_enum AS ENUM (
     'BOOTSTRAP_NULL_NOT_REJECTED',
     'BELOW_SELIC_HURDLE',
     'DRAWDOWN_LIMIT_BREACHED',
-    'LIVE_SLIPPAGE_DRIFT'
+    'LIVE_SLIPPAGE_DRIFT',
+    'COMPUTE_BUDGET_EXCEEDED',
+    'PARITY_VERIFICATION_FAILED',
+    'EXECUTION_FRAGILITY'
 );
 
 -- ============================================================================

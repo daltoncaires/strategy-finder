@@ -1,57 +1,451 @@
-"""Stage 06: Declarative DAG Compiler (StrategyManifest v1 -> Polars LazyFrame)."""
+"""Stage 06: Declarative compiler (StrategyManifest v1 -> causal Polars LazyFrame)."""
 
 from __future__ import annotations
 
-from graphlib import TopologicalSorter
-from typing import Any, Literal
+import ast
+import operator
+from datetime import datetime
+from graphlib import CycleError, TopologicalSorter
+from typing import Any, Literal, Protocol
 
+import numpy as np
 import polars as pl
+import yaml
 from pydantic import BaseModel, Field, field_validator
 
+from strategy_finder.adapters.duckdb_parquet_store import UniverseFilterSpec
+from strategy_finder.domain.state_machine import (
+    CampaignContext,
+    CampaignState,
+    StageOutcome,
+)
+from strategy_finder.domain.taxonomy import FailureTaxonomy
 
-class FeatureNodeSpec(BaseModel):
-    """Single node in the causal feature DAG."""
+# ============================================================================
+# 1. Manifest schema (Pydantic v2)
+# ============================================================================
+NodeOp = Literal[
+    "LOG_RETURN",
+    "PCT_CHANGE",
+    "ROLLING_STD",
+    "ROLLING_ZSCORE",
+    "EMA",
+    "BOOK_SPREAD_BPS",
+]
 
-    id: str
-    op: Literal[
-        "LOG_RETURN",
-        "PCT_CHANGE",
-        "ROLLING_STD",
-        "ROLLING_ZSCORE",
-        "EMA",
-        "BOOK_SPREAD_BPS",
-    ]
-    inputs: list[str]
-    params: dict[str, Any] = Field(default_factory=dict)
+
+class DagNodeSpec(BaseModel):
+    """Single node of the causal feature DAG."""
+
+    id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
+    op: NodeOp
+    inputs: list[str] = Field(min_length=1, max_length=2)
+    params: dict[str, int | float] = Field(default_factory=dict)
+    dtype: Literal["float32", "float64"] = "float32"
 
     @field_validator("params")
     @classmethod
-    def _forbid_lookahead(cls, v: dict[str, Any]) -> dict[str, Any]:
-        if v.get("lag", 1) < 1:
-            raise ValueError("lag must be >= 1 (no look-ahead)")
+    def _forbid_lookahead(cls, v: dict[str, int | float]) -> dict[str, int | float]:
+        if "lag" in v and v["lag"] < 1:
+            raise ValueError("Look-ahead detected: 'lag' must be >= 1.")
         if "window" in v and v["window"] < 2:
-            raise ValueError("window must be >= 2")
+            raise ValueError("'window' must be >= 2.")
         return v
+
+
+class FeatureDagSpec(BaseModel):
+    """Causal feature DAG with explicit warmup."""
+
+    warmup_bars: int = Field(ge=1)
+    nodes: list[DagNodeSpec] = Field(min_length=1)
 
 
 class SizingSpec(BaseModel):
     """Position sizing specification."""
 
-    method: Literal["INVERSE_VOLATILITY_TARGET", "EQUAL_WEIGHT"]
-    target_annual_vol: float = 0.15
-    max_weight_per_asset: float = 0.25
-    max_gross_leverage: float = 2.0
+    method: Literal["INVERSE_VOLATILITY_TARGET", "EQUAL_WEIGHT"] = "EQUAL_WEIGHT"
+    target_annual_vol: float = Field(default=0.15, gt=0.0, le=1.0)
+    vol_input_node: str | None = None
+    max_weight_per_asset: float = Field(default=0.25, gt=0.0, le=1.0)
+    max_gross_leverage: float = Field(default=2.0, gt=0.0, le=5.0)
+    min_notional_buffer_mult: float = Field(default=1.25, ge=1.0)
 
 
+class SignalAndSizingSpec(BaseModel):
+    """Entry/exit predicates and sizing."""
+
+    entry_long_expr: str
+    entry_short_expr: str
+    exit_long_expr: str
+    exit_short_expr: str
+    sizing: SizingSpec
+
+
+class GoldenTestCase(BaseModel):
+    """Reference case for bitwise parity verification."""
+
+    timestamp_utc: datetime
+    symbol: str
+    expected_nodes: dict[str, float]
+    expected_signal: Literal["LONG", "SHORT", "FLAT"]
+    expected_target_weight: float
+
+
+class ParityVerificationSpec(BaseModel):
+    """Golden-vector parity tolerance and cases."""
+
+    tolerance_atol: float = Field(default=1e-6, gt=0.0)
+    test_cases: list[GoldenTestCase] = Field(default_factory=list)
+
+
+class CompiledManifestSpec(BaseModel):
+    """Validated subset of StrategyManifest v1 consumed by the compiler."""
+
+    schema_version: Literal["strategy_manifest.v1"]
+    base_cadence: Literal["1m", "5m", "15m", "1h", "4h"] = "5m"
+    decision_offset_ms: int = Field(default=150, ge=0, le=5000)
+    universe_filter: UniverseFilterSpec
+    feature_dag: FeatureDagSpec
+    signal_and_sizing: SignalAndSizingSpec
+    maker_offset_bps: float = Field(default=0.5, ge=0.0)
+    parity_verification: ParityVerificationSpec = Field(default_factory=ParityVerificationSpec)
+
+
+# ============================================================================
+# 2. Safe AST compiler (no eval)
+# ============================================================================
+_SAFE_COMPARISONS: dict[type[ast.cmpop], Any] = {
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+}
+
+
+def compile_boolean_expr_to_polars(expr_str: str, allowed_columns: set[str]) -> pl.Expr:
+    """Translate a declarative boolean expression into a Polars predicate via AST."""
+    normalized = (
+        expr_str.replace(" AND ", " and ")
+        .replace(" OR ", " or ")
+        .replace(" NOT ", " not ")
+    )
+    tree = ast.parse(normalized, mode="eval")
+
+    def _visit(node: ast.AST) -> Any:
+        if isinstance(node, ast.Expression):
+            return _visit(node.body)
+
+        if isinstance(node, ast.BoolOp):
+            values = [_visit(v) for v in node.values]
+            acc = values[0]
+            if not isinstance(acc, pl.Expr):
+                raise ValueError("Boolean operands must be column expressions.")
+            for nxt in values[1:]:
+                if not isinstance(nxt, pl.Expr):
+                    raise ValueError("Boolean operands must be column expressions.")
+                acc = (acc & nxt) if isinstance(node.op, ast.And) else (acc | nxt)
+            return acc
+
+        if isinstance(node, ast.UnaryOp):
+            operand = _visit(node.operand)
+            if isinstance(node.op, ast.Not) and isinstance(operand, pl.Expr):
+                return ~operand
+            if isinstance(node.op, ast.USub) and isinstance(operand, (int, float)):
+                return -operand
+            raise ValueError(f"Unary operator not allowed: {ast.dump(node)}")
+
+        if isinstance(node, ast.Compare):
+            if len(node.ops) != 1 or len(node.comparators) != 1:
+                raise ValueError("Chained comparisons are not supported; use explicit AND.")
+            op_type = type(node.ops[0])
+            if op_type not in _SAFE_COMPARISONS:
+                raise ValueError(f"Unsupported comparator: {op_type.__name__}")
+            return _SAFE_COMPARISONS[op_type](_visit(node.left), _visit(node.comparators[0]))
+
+        if isinstance(node, ast.Name):
+            if node.id not in allowed_columns:
+                raise ValueError(f"Undeclared or forbidden DAG variable: '{node.id}'")
+            return pl.col(node.id)
+
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, bool)):
+            return node.value
+
+        raise ValueError(f"Syntax forbidden in compiler: {ast.dump(node)}")
+
+    compiled = _visit(tree)
+    if not isinstance(compiled, pl.Expr):
+        raise ValueError("Expression must resolve to a boolean Polars predicate.")
+    return compiled
+
+
+# ============================================================================
+# 3. Ports
+# ============================================================================
+class LakehouseSourcePort(Protocol):
+    def resolve_rolling_universe(
+        self, as_of_utc: datetime, spec: UniverseFilterSpec
+    ) -> list[str]: ...
+
+    def load_point_in_time_panel(
+        self,
+        symbols: list[str],
+        cadence: str,
+        start_utc: datetime,
+        end_utc: datetime,
+        decision_offset_ms: int,
+    ) -> pl.LazyFrame: ...
+
+
+class ManifestSourcePort(Protocol):
+    async def load_campaign_manifest_yaml(
+        self, campaign_id: str
+    ) -> tuple[str, datetime, datetime]: ...
+
+    async def save_compiled_panel_cache(self, campaign_id: str, lf: pl.LazyFrame) -> str: ...
+
+
+# ============================================================================
+# 4. Stage 06
+# ============================================================================
 class Stage06DeclarativeCompiler:
-    """Compiles causal feature DAGs and computes target weights."""
+    """Compiles causal feature DAGs, validates parity and computes target weights."""
+
+    BASE_SCHEMA_COLUMNS: frozenset[str] = frozenset(
+        {
+            "timestamp_us",
+            "decision_time_us",
+            "available_at_us",
+            "symbol",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_volume",
+            "mark_price",
+            "mark_high",
+            "mark_low",
+            "best_bid",
+            "best_ask",
+            "depth_10bps_usdt",
+            "last_funding_rate",
+            "is_funding_cut",
+            "open_interest_usdt",
+        }
+    )
+
+    def __init__(
+        self,
+        lakehouse: LakehouseSourcePort | None = None,
+        manifest_store: ManifestSourcePort | None = None,
+    ) -> None:
+        self._lakehouse = lakehouse
+        self._manifest_store = manifest_store
+
+    @property
+    def stage_name(self) -> str:
+        return "stage_06_declarative_compiler"
+
+    async def execute(self, ctx: CampaignContext) -> StageOutcome:
+        if self._lakehouse is None or self._manifest_store is None:
+            raise RuntimeError("Stage 06 requires a lakehouse and a manifest store.")
+
+        raw_yaml, start_utc, end_utc = await self._manifest_store.load_campaign_manifest_yaml(
+            str(ctx.campaign_id)
+        )
+        spec = CompiledManifestSpec.model_validate(yaml.safe_load(raw_yaml))
+
+        symbols = self._lakehouse.resolve_rolling_universe(start_utc, spec.universe_filter)
+        if not symbols:
+            return StageOutcome(
+                next_state=CampaignState.REJECTED_DATA_INADMISSIBLE,
+                failure_taxonomy=FailureTaxonomy.PIT_DATA_UNAVAILABLE,
+                evidence_payload={"reason": "No asset passed the PiT liquidity filters."},
+            )
+
+        pit_lf = self._lakehouse.load_point_in_time_panel(
+            symbols=symbols,
+            cadence=spec.base_cadence,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            decision_offset_ms=spec.decision_offset_ms,
+        )
+        compiled_lf = self.compile_lazyframe(pit_lf, spec)
+
+        parity_errors = self._verify_golden_vectors(compiled_lf, spec.parity_verification)
+        if parity_errors:
+            return StageOutcome(
+                next_state=CampaignState.REJECTED_DATA_INADMISSIBLE,
+                failure_taxonomy=FailureTaxonomy.PARITY_VERIFICATION_FAILED,
+                evidence_payload={"parity_errors": parity_errors},
+            )
+
+        cache_uri = await self._manifest_store.save_compiled_panel_cache(
+            str(ctx.campaign_id), compiled_lf
+        )
+        return StageOutcome(
+            next_state=CampaignState.COMPILED_DAG,
+            failure_taxonomy=FailureTaxonomy.NONE,
+            evidence_payload={
+                "universe_count": len(symbols),
+                "symbols": symbols,
+                "dag_node_count": len(spec.feature_dag.nodes),
+                "compiled_panel_uri": cache_uri,
+            },
+        )
 
     @staticmethod
-    def topological_order(nodes: list[FeatureNodeSpec]) -> list[FeatureNodeSpec]:
+    def topological_order(nodes: list[DagNodeSpec]) -> list[DagNodeSpec]:
         node_map = {n.id: n for n in nodes}
         graph = {n.id: [inp for inp in n.inputs if inp in node_map] for n in nodes}
-        order = list(TopologicalSorter(graph).static_order())
+        try:
+            order = list(TopologicalSorter(graph).static_order())
+        except CycleError as exc:
+            raise ValueError(f"Cycle detected in feature_dag: {exc}") from exc
         return [node_map[nid] for nid in order]
+
+    def compile_lazyframe(self, base_lf: pl.LazyFrame, spec: CompiledManifestSpec) -> pl.LazyFrame:
+        """Build the causal Polars plan: features, position state and target weight."""
+        node_map = {n.id: n for n in spec.feature_dag.nodes}
+        graph: dict[str, set[str]] = {}
+        for node in spec.feature_dag.nodes:
+            if node.id in self.BASE_SCHEMA_COLUMNS:
+                raise ValueError(f"Node id conflicts with a base column: '{node.id}'")
+            graph[node.id] = set(node.inputs)
+        try:
+            ordered_ids = list(TopologicalSorter(graph).static_order())
+        except CycleError as exc:
+            raise ValueError(f"Cycle detected in feature_dag: {exc}") from exc
+
+        lf = base_lf.sort(["symbol", "timestamp_us"])
+        available_cols = set(self.BASE_SCHEMA_COLUMNS)
+
+        for nid in ordered_ids:
+            if nid in self.BASE_SCHEMA_COLUMNS:
+                continue
+            if nid not in node_map:
+                raise ValueError(f"Missing DAG dependency: '{nid}'")
+            node = node_map[nid]
+            lf = lf.with_columns(self._build_node_expr(node).over("symbol").alias(node.id))
+            available_cols.add(node.id)
+
+        sig = spec.signal_and_sizing
+        long_entry = compile_boolean_expr_to_polars(sig.entry_long_expr, available_cols)
+        short_entry = compile_boolean_expr_to_polars(sig.entry_short_expr, available_cols)
+        long_exit = compile_boolean_expr_to_polars(sig.exit_long_expr, available_cols)
+        short_exit = compile_boolean_expr_to_polars(sig.exit_short_expr, available_cols)
+
+        lf = lf.with_columns(
+            (pl.int_range(0, pl.len()).over("symbol") >= spec.feature_dag.warmup_bars).alias(
+                "_is_warmed_up"
+            )
+        )
+        lf = lf.with_columns(
+            pl.when(pl.col("_is_warmed_up") & long_entry & ~short_entry)
+            .then(1)
+            .when(pl.col("_is_warmed_up") & short_entry & ~long_entry)
+            .then(-1)
+            .otherwise(0)
+            .alias("_raw_entry"),
+            pl.when(long_exit).then(True).otherwise(False).alias("_exit_long"),
+            pl.when(short_exit).then(True).otherwise(False).alias("_exit_short"),
+        )
+        lf = lf.with_columns(
+            pl.struct(["_raw_entry", "_exit_long", "_exit_short"])
+            .map_batches(self._resolve_position_state, return_dtype=pl.Int8)
+            .over("symbol")
+            .alias("position_side")
+        )
+
+        sz = sig.sizing
+        if sz.method == "INVERSE_VOLATILITY_TARGET":
+            if sz.vol_input_node is None or sz.vol_input_node not in available_cols:
+                raise ValueError(f"Missing volatility node: '{sz.vol_input_node}'")
+            raw_weight = (
+                pl.col("position_side").cast(pl.Float64)
+                * (sz.target_annual_vol / pl.col(sz.vol_input_node).clip(lower_bound=0.05))
+            )
+        else:
+            raw_weight = pl.col("position_side").cast(pl.Float64)
+
+        raw_weight = raw_weight.clip(
+            lower_bound=-sz.max_weight_per_asset, upper_bound=sz.max_weight_per_asset
+        )
+        lf = (
+            lf.with_columns(raw_weight.fill_null(0.0).alias("_unscaled_weight"))
+            .with_columns(
+                pl.col("_unscaled_weight").abs().sum().over("timestamp_us").alias("_gross_sum")
+            )
+            .with_columns(
+                pl.when(pl.col("_gross_sum") > sz.max_gross_leverage)
+                .then(pl.col("_unscaled_weight") * (sz.max_gross_leverage / pl.col("_gross_sum")))
+                .otherwise(pl.col("_unscaled_weight"))
+                .alias("target_weight"),
+                pl.col("last_funding_rate").alias("funding_rate"),
+                (
+                    (pl.col("close") / pl.col("close").shift(1).over("symbol")) - 1.0
+                )
+                .rolling_std(window_size=24, min_samples=2)
+                .over("symbol")
+                .fill_null(0.002)
+                .alias("realized_vol_bar"),
+                pl.lit(0.75 if spec.maker_offset_bps > 0 else 0.0).alias("maker_fill_prob"),
+            )
+        )
+        return lf
+
+    def _build_node_expr(self, node: DagNodeSpec) -> pl.Expr:
+        target_dtype = pl.Float32 if node.dtype == "float32" else pl.Float64
+        col0 = pl.col(node.inputs[0])
+
+        if node.op == "LOG_RETURN":
+            lag = int(node.params.get("lag", 1))
+            expr = (col0 / col0.shift(lag)).log()
+        elif node.op == "PCT_CHANGE":
+            lag = int(node.params.get("lag", 1))
+            expr = (col0 / col0.shift(lag)) - 1.0
+        elif node.op == "ROLLING_STD":
+            win = int(node.params["window"])
+            min_p = int(node.params.get("min_periods", win))
+            ann = float(node.params.get("annualize_factor", 1.0))
+            expr = col0.rolling_std(window_size=win, min_samples=min_p) * np.sqrt(ann)
+        elif node.op == "ROLLING_ZSCORE":
+            win = int(node.params["window"])
+            min_p = int(node.params.get("min_periods", win))
+            mean_e = col0.rolling_mean(window_size=win, min_samples=min_p)
+            std_e = col0.rolling_std(window_size=win, min_samples=min_p)
+            expr = (col0 - mean_e) / std_e.clip(lower_bound=1e-12)
+        elif node.op == "EMA":
+            span = int(node.params["window"])
+            expr = col0.ewm_mean(span=span, adjust=False)
+        elif node.op == "BOOK_SPREAD_BPS":
+            bid = pl.col(node.inputs[0])
+            ask = pl.col(node.inputs[1])
+            mid = (bid + ask) * 0.5
+            expr = ((ask - bid) / mid.clip(lower_bound=1e-12)) * 10_000.0
+        else:  # pragma: no cover - guarded by Literal
+            raise ValueError(f"Unsupported operator: {node.op}")
+        return expr.cast(target_dtype)
+
+    @staticmethod
+    def _resolve_position_state(struct_series: pl.Series) -> pl.Series:
+        """Deterministic position state machine per asset (LONG=1, SHORT=-1, FLAT=0)."""
+        entries = struct_series.struct.field("_raw_entry").to_numpy()
+        exit_l = struct_series.struct.field("_exit_long").to_numpy()
+        exit_s = struct_series.struct.field("_exit_short").to_numpy()
+
+        n = len(entries)
+        out = np.zeros(n, dtype=np.int8)
+        state = 0
+        for i in range(n):
+            if state == 1 and bool(exit_l[i]) or state == -1 and bool(exit_s[i]):
+                state = 0
+            if state == 0 and entries[i] != 0:
+                state = int(entries[i])
+            out[i] = state
+        return pl.Series(out, dtype=pl.Int8)
 
     @staticmethod
     def compute_weights(
@@ -59,7 +453,7 @@ class Stage06DeclarativeCompiler:
         volatilities: pl.Series,
         sizing: SizingSpec,
     ) -> pl.Series:
-        """Compute target portfolio weights for INVERSE_VOLATILITY_TARGET or EQUAL_WEIGHT."""
+        """Compute target weights for INVERSE_VOLATILITY_TARGET or EQUAL_WEIGHT."""
         active = signals.abs() > 0
         n_active = int(active.sum())
         if n_active == 0:
@@ -78,3 +472,40 @@ class Stage06DeclarativeCompiler:
         if gross > sizing.max_gross_leverage and gross > 0.0:
             clipped = clipped * (sizing.max_gross_leverage / gross)
         return clipped
+
+    def _verify_golden_vectors(
+        self,
+        compiled_lf: pl.LazyFrame,
+        parity_spec: ParityVerificationSpec,
+    ) -> list[str]:
+        """Audit exact numeric parity against the manifest's reference cases."""
+        if not parity_spec.test_cases:
+            return []
+
+        errors: list[str] = []
+        for tc in parity_spec.test_cases:
+            ts_us = int(tc.timestamp_utc.timestamp() * 1_000_000)
+            row_df = compiled_lf.filter(
+                (pl.col("timestamp_us") == ts_us) & (pl.col("symbol") == tc.symbol)
+            ).collect()
+            if row_df.is_empty():
+                errors.append(f"Timestamp {tc.timestamp_utc} / {tc.symbol} missing from panel.")
+                continue
+
+            row = row_df.row(0, named=True)
+            for node_name, expected_val in tc.expected_nodes.items():
+                actual_val = float(row[node_name])
+                if not np.isclose(actual_val, expected_val, atol=parity_spec.tolerance_atol):
+                    errors.append(
+                        f"Divergence in {node_name} ({tc.symbol} @ {tc.timestamp_utc}): "
+                        f"expected={expected_val}, got={actual_val}"
+                    )
+            actual_weight = float(row["target_weight"])
+            if not np.isclose(
+                actual_weight, tc.expected_target_weight, atol=parity_spec.tolerance_atol
+            ):
+                errors.append(
+                    f"Divergence in target_weight ({tc.symbol}): "
+                    f"expected={tc.expected_target_weight}, got={actual_weight}"
+                )
+        return errors
