@@ -1,5 +1,7 @@
 """Unit tests for Stages 02, 03, 06, 07, 09 and the BRL benchmark ETL."""
 
+import asyncio
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,6 +12,7 @@ from strategy_finder.stages.s02_hypothesis_factory import Stage02HypothesisFacto
 from strategy_finder.stages.s03_feasibility import FeasibilityInput, Stage03EconomicFeasibility
 from strategy_finder.stages.s07_research_engine import (
     MicrostructureConfig,
+    SimulationArtifactResult,
     Stage07UniversalResearchEngine,
 )
 from strategy_finder.stages.s09_economic_qualification import (
@@ -107,3 +110,35 @@ def test_stage09_dual_ledger_decomposition_and_gate() -> None:
     assert metrics["delta_r_brl_hedged"] > 0.067
     outcome = Stage09EconomicQualification().evaluate(inp)
     assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
+
+
+def test_stage07_records_best_variant_position_for_stage08() -> None:
+    engine = Stage07UniversalResearchEngine(
+        MicrostructureConfig(usd_brl_initial_rate=5.5), variant_indices=[0, 5]
+    )
+    engine._loader = SimpleNamespace(load_aligned_panel=lambda campaign_id, idx: None)
+    results = {
+        0: SimulationArtifactResult(0, 1, 10.0, 1.0, 0.0, 9.0, False, 0.1, 0.5, "a"),
+        5: SimulationArtifactResult(5, 1, 10.0, 1.0, 0.0, 9.0, False, 0.1, 2.5, "b"),
+    }
+    engine._simulate_single_variant = lambda ctx, idx, lf: results[idx]
+
+    outcome = asyncio.run(engine.execute(SimpleNamespace(campaign_id="c")))
+
+    assert outcome.next_state == CampaignState.SIMULATION_COMPLETED
+    assert engine.last_best_variant_position == 1
+
+
+def test_stage07_clears_winner_when_every_variant_liquidates() -> None:
+    engine = Stage07UniversalResearchEngine(
+        MicrostructureConfig(usd_brl_initial_rate=5.5), variant_indices=[0]
+    )
+    engine._loader = SimpleNamespace(load_aligned_panel=lambda campaign_id, idx: None)
+    engine._simulate_single_variant = lambda ctx, idx, lf: SimulationArtifactResult(
+        0, 1, -10.0, 1.0, 0.0, -11.0, True, 1.0, 0.0, "a"
+    )
+
+    outcome = asyncio.run(engine.execute(SimpleNamespace(campaign_id="c")))
+
+    assert outcome.next_state == CampaignState.REJECTED_INSOLVENCY
+    assert engine.last_best_variant_position is None

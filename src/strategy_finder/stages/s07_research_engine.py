@@ -94,6 +94,9 @@ class Stage07UniversalResearchEngine:
         self._brackets = brackets_by_symbol or {}
         self._output_dir = output_dir or Path(".")
         self._variants = variant_indices or [0]
+        #: Column position of the winning variant inside the returns matrix,
+        #: recorded so Stage 08 consumes the same winner chosen here.
+        self.last_best_variant_position: int | None = None
 
     @property
     def stage_name(self) -> str:
@@ -109,6 +112,7 @@ class Stage07UniversalResearchEngine:
             results.append(self._simulate_single_variant(ctx, v_idx, lf))
 
         if all(r.liquidation_occurred for r in results):
+            self.last_best_variant_position = None
             return StageOutcome(
                 next_state=CampaignState.REJECTED_INSOLVENCY,
                 failure_taxonomy=FailureTaxonomy.MARGIN_LIQUIDATION,
@@ -121,6 +125,7 @@ class Stage07UniversalResearchEngine:
 
         survivors = [r for r in results if not r.liquidation_occurred]
         best = max(survivors, key=lambda r: r.sharpe_raw_is)
+        self.last_best_variant_position = self._variants.index(best.variant_index)
         return StageOutcome(
             next_state=CampaignState.SIMULATION_COMPLETED,
             failure_taxonomy=FailureTaxonomy.NONE,

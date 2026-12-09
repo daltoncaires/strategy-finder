@@ -25,11 +25,11 @@ Bootstrap:
 - `strategy-finder discover-hypotheses`: Roda Estágio 01 → Estágio 02 e persiste as hipóteses ranqueadas por EVOI.
 - `strategy-finder create-campaign --hypothesis-code`: Insere a campanha em `02_HYPOTHESIS_FORMULATED` pinada na hipótese existente.
 - `strategy-finder run-campaign`: Executa o `ScientificPipelineRunner` até estado terminal ou `10_ADMITTED_SHADOW`.
-- `strategy-finder run-queue`: Percorre `list_runnable_campaigns` por `--iterations`, retomando cada campanha não terminal.
+- `strategy-finder run-queue`: Percorre `list_runnable_campaigns` por `--iterations`, retomando cada campanha não terminal. Com `--until-empty`, funciona como worker: continua consultando a fila até não restar campanha executável.
 
 Dados:
 - `strategy-finder etl-binance`: Ingestão PiT de um símbolo-mês (`klines_1m`, `mark_index_1m`, `index_1m`, `funding`, `book_ticker`, `metrics`, liquidações opcionais).
-- `strategy-finder etl-binance-backfill`: Itera `--start/--end` (YYYY-MM) e `--symbols`/`--symbols-file`, com retry exponencial e `--skip-existing`.
+- `strategy-finder etl-binance-backfill`: Itera `--start/--end` (YYYY-MM) e `--symbols`/`--symbols-file`, com retry exponencial, `--skip-existing` e relatório `missing` de partições incompletas.
 - `strategy-finder ingest-exchange-info`: Snapshot de `exchangeInfo` para `onboard_date_us`.
 - `strategy-finder etl-brl-macro`: Ingestão PiT de SGS 11, SGS 432 e Tesouro Selic.
 - `strategy-finder etl-fx`: Ingestão PTAX (BCB) e SOFR (FRED) para o duplo ledger.

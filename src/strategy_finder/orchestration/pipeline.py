@@ -183,6 +183,12 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
             matrix, best_idx = result.matrix, result.best_variant_idx
         else:
             matrix, best_idx = result, deps.stage08_best_variant_idx
+
+        # Prefer the winner recorded by Stage 07 so Stage 08 validates the same
+        # variant the simulation selected, instead of re-deriving it.
+        evidence_pos = getattr(deps.engine, "last_best_variant_position", None)
+        if evidence_pos is not None and 0 <= evidence_pos < matrix.shape[1]:
+            best_idx = evidence_pos
         return deps.stage08_validator.evaluate(
             matrix,
             best_variant_idx=best_idx,

@@ -10,7 +10,7 @@ from uuid import UUID
 import numpy as np
 import pytest
 
-from strategy_finder.domain.state_machine import CampaignState
+from strategy_finder.domain.state_machine import CampaignState, StageOutcome
 from strategy_finder.orchestration.pipeline import PipelineDependencies, build_stage_registry
 from strategy_finder.stages.s01_economic_intelligence import (
     IntelligenceBrief,
@@ -256,3 +256,48 @@ async def test_stage08_bundle_selects_best_variant_and_stage09_derives_returns()
     outcome = registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
     assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
     assert outcome.evidence_payload["max_drawdown_oos"] == pytest.approx(0.0)
+
+
+def test_stage08_uses_stage07_winner_position() -> None:
+    captured: dict[str, object] = {}
+
+    class _CapturingValidator:
+        def evaluate(self, matrix: object, **kwargs: object) -> StageOutcome:
+            captured["matrix"] = matrix
+            captured.update(kwargs)
+            return StageOutcome(next_state=CampaignState.STATISTICALLY_VALIDATED)
+
+    matrix = np.zeros((20, 3))
+    deps = _deps(
+        stage08_validator=_CapturingValidator(),
+        stage08_variant_returns=matrix,
+        stage08_best_variant_idx=0,
+        engine=SimpleNamespace(stage_name="engine", last_best_variant_position=2),
+    )
+
+    registry = build_stage_registry(deps)
+    registry[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
+
+    assert captured["best_variant_idx"] == 2
+    assert captured["matrix"].shape == (20, 3)
+
+
+def test_stage08_ignores_out_of_range_stage07_position() -> None:
+    captured: dict[str, object] = {}
+
+    class _CapturingValidator:
+        def evaluate(self, matrix: object, **kwargs: object) -> StageOutcome:
+            captured["matrix"] = matrix
+            captured.update(kwargs)
+            return StageOutcome(next_state=CampaignState.STATISTICALLY_VALIDATED)
+
+    deps = _deps(
+        stage08_validator=_CapturingValidator(),
+        stage08_variant_returns=np.zeros((20, 2)),
+        stage08_best_variant_idx=1,
+        engine=SimpleNamespace(stage_name="engine", last_best_variant_position=9),
+    )
+
+    build_stage_registry(deps)[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
+
+    assert captured["best_variant_idx"] == 1

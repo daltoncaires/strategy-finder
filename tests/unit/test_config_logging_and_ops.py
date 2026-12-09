@@ -231,6 +231,14 @@ def test_backfill_skips_existing_partitions(
     assert "BTCUSDT:2026-01" in summary["skipped"]
     assert ("ETHUSDT", 2026, 1) in _BackfillETL.calls
     assert ("BTCUSDT", 2026, 2) in _BackfillETL.calls
+    # The fake ETL writes no partitions, so every pair except the pre-seeded one
+    # is reported as incomplete.
+    assert "BTCUSDT:2026-01" not in summary["missing"]
+    assert set(summary["missing"]) == {
+        "BTCUSDT:2026-02",
+        "ETHUSDT:2026-01",
+        "ETHUSDT:2026-02",
+    }
 
 
 def test_backfill_records_failures_after_retries(
@@ -507,3 +515,35 @@ def test_build_deps_uses_ptax_rate_for_simulation(
 
     assert deps.engine.config.usd_brl_initial_rate == pytest.approx(5.77)
     assert deps.macro_overrides == {"usd_brl_entry_ask": 5.77, "sofr_return": 0.05}
+
+
+def test_run_queue_until_empty_drains_worker_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.orchestration.pipeline as pipeline_mod
+    import strategy_finder.orchestration.runner as runner_mod
+
+    ids = [uuid4(), uuid4(), uuid4()]
+    repo = _QueueRepo(ids)
+    _QueueRunner.seen = []
+    monkeypatch.setattr(cli, "load_campaign_config", lambda path: object())
+    monkeypatch.setattr(cli, "_build_deps", lambda cfg, repo=None: object())
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (repo, _DisposingEngine()))
+    monkeypatch.setattr(pipeline_mod, "build_stage_registry", lambda deps: {})
+    monkeypatch.setattr(runner_mod, "ScientificPipelineRunner", _QueueRunner)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "run-queue",
+            "--config", str(tmp_path / "c.yaml"),
+            "--limit", "2",
+            "--until-empty",
+            "--sleep-seconds", "0",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert _QueueRunner.seen == ids
+    assert len(json.loads(result.stdout)) == 3
+    assert repo.iterations == 3

@@ -9,6 +9,8 @@ O **Estágio 08 (Scientific Validation)** atua como um filtro estatístico *fail
 
 Cada campanha de pesquisa entra no Estágio 08 contendo a matriz de retornos líquidos por período $R \in \mathbb{R}^{T \times M}$ (onde $T$ é o número de observações temporais e $M$ é o número de variantes paramétricas testadas dentro da mesma família de hipótese), além do contador acumulado global $N_{\text{global}}$ de tentativas históricas do sistema.
 
+A matriz $R$ é montada a partir dos Parquets por variante gravados pelo Estágio 07 (`{campaign_id}_vNNN_returns.parquet`), na ordem de `variant_indices`; cada coluna é uma variante e cada linha um passo temporal. A coluna validada é a vencedora registrada pelo próprio Estágio 07 (`last_best_variant_position`, a maior Sharpe entre variantes não liquidadas), e não uma re-derivação do Estágio 08 — assim o gate estatístico audita exatamente o artefato que a simulação escolheu. Quando o Estágio 07 não roda no mesmo processo (retomada isolada), o provider reconstrói a mesma regra a partir dos arquivos e marca variantes liquidadas como inelegíveis.
+
 ```
 Matriz de Retornos Líquidos R (T × M) + Histórico Global N_global
        │

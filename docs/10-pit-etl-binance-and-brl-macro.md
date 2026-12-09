@@ -615,7 +615,7 @@ strategy-finder etl-binance-backfill \
 
 * `--symbols` aceita CSV (`BTCUSDT,ETHUSDT`); `--symbols-file` lê um símbolo por linha e ignora `#` comentários. As duas fontes são unidas e deduplicadas.
 * `--skip-existing` (padrão `true`) pula o mês quando `dataset=klines_1m/symbol=.../year=.../month=.../part-000.parquet` já existe. Use `--no-skip-existing` para forçar reingestão.
-* A saída é um JSON com `symbols`, `months`, `ingested`, `skipped` e `failures`. Erros de rede (`httpx.HTTPError`) são repetidos até `max_retries` com espera `retry_backoff_sec * 2**attempt`; ao esgotar, o par vai para `failures` e o loop continua.
+* A saída é um JSON com `symbols`, `months`, `ingested`, `skipped`, `failures` e `missing`. `missing` lista os pares símbolo-mês sem partição `klines_1m` ao final da execução, funcionando como checagem de completude do backfill. Erros de rede (`httpx.HTTPError`) são repetidos até `max_retries` com espera `retry_backoff_sec * 2**attempt`; ao esgotar, o par vai para `failures` e o loop continua.
 * O comando **não** aplica rate-limit próprio: a Binance Vision responde por arquivo estático e o backoff cobre apenas falhas transitórias. Para catálogos grandes, rode por faixas de meses e monitore `failures`.
 
 ### 6.2 Snapshot de listagem (`ingest-exchange-info`)

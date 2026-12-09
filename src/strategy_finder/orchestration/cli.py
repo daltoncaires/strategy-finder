@@ -162,12 +162,19 @@ def etl_binance_backfill(
                             )
                         else:
                             await asyncio.sleep(retry_backoff_sec * (2**attempt))
+        missing = [
+            f"{symbol}:{year:04d}-{month:02d}"
+            for symbol in symbol_list
+            for year, month in months
+            if not _partition_exists(lakehouse, "klines_1m", symbol, year, month)
+        ]
         return {
             "symbols": len(symbol_list),
             "months": len(months),
             "ingested": ingested,
             "skipped": skipped,
             "failures": failures,
+            "missing": missing,
         }
 
     typer.echo(json.dumps(asyncio.run(_run()), indent=2))
@@ -618,8 +625,15 @@ def run_queue(
     limit: int = typer.Option(10, min=1, help="Campaigns per iteration"),
     iterations: int = typer.Option(1, min=1, help="Polling iterations"),
     sleep_seconds: float = typer.Option(60.0, min=0.0, help="Delay between iterations"),
+    until_empty: bool = typer.Option(
+        False, "--until-empty", help="Keep polling until no runnable campaign remains"
+    ),
 ) -> None:
-    """Run every campaign still inside the autonomous pipeline."""
+    """Run every campaign still inside the autonomous pipeline.
+
+    Use ``--until-empty`` as a worker loop: it polls the queue, drains every
+    runnable campaign and exits only when the queue is empty.
+    """
     from strategy_finder.orchestration.pipeline import build_stage_registry
     from strategy_finder.orchestration.runner import ScientificPipelineRunner
 
@@ -629,9 +643,12 @@ def run_queue(
         repo, engine = _make_repo(_db_url())
         results: list[dict[str, Any]] = []
         try:
-            for iteration in range(iterations):
+            iteration = 0
+            while True:
                 campaign_ids = await repo.list_runnable_campaigns(limit)
                 if not campaign_ids:
+                    break
+                if not until_empty and iteration >= iterations:
                     break
                 for campaign_id in campaign_ids:
                     deps = _build_deps(cfg, repo)
@@ -644,7 +661,8 @@ def run_queue(
                             "evidence_hash": ctx.last_evidence_hash,
                         }
                     )
-                if iteration < iterations - 1:
+                iteration += 1
+                if until_empty or iteration < iterations:
                     await asyncio.sleep(sleep_seconds)
         finally:
             await engine.dispose()
