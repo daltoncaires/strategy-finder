@@ -62,3 +62,27 @@ def test_agents_metadata_documents_the_external_boundaries() -> None:
     for boundary in ("L2 depth", "Liquidations", "Trader Bot runtime"):
         assert boundary in text
     assert "BotRuntimeEnginePort" in text
+
+
+def test_agents_exit_states_match_module_code() -> None:
+    for agent in _metadata()["agents"]:
+        module = ROOT / "src" / "strategy_finder" / agent["module"]
+        names = set(
+            re.findall(r"CampaignState\.([A-Z_]+)", module.read_text(encoding="utf-8"))
+        )
+        found = {CampaignState[name].value for name in names}
+        declared = {token.strip() for token in str(agent["exit_state"]).split("|")}
+
+        assert declared == found, f"{agent['id']} exit_state drifted from its module"
+
+
+def test_agents_documents_every_cli_command() -> None:
+    import typer.main
+
+    from strategy_finder.orchestration.cli import app
+
+    registered = set(typer.main.get_command(app).commands)
+    text = AGENTS.read_text(encoding="utf-8")
+
+    for command in registered:
+        assert f"strategy-finder {command}" in text or f"`{command}" in text, command

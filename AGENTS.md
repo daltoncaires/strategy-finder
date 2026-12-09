@@ -20,8 +20,9 @@ orders; the Trader Bot is an external runtime.
    enum, the Alembic DDL and `docs/05` must agree.
 4. **Determinism.** `StageOutcome.evidence_hash` is a SHA-256 over the payload;
    avoid unordered structures in evidence.
-5. **Validation is local.** There is no CI in this repository (`.github/` holds no
-   workflows). Run `ruff`, `pytest` and coverage locally before committing.
+5. **Validation is local.** There is no CI in this repository: do not add
+   `.github/workflows`, status badges or required checks. Run `ruff`, `pytest`
+   and coverage locally before committing.
 6. **No external metrics backend.** Observability is structured logs plus the
    in-process `RunMetrics` counters; do not add a Prometheus dependency.
 
@@ -40,7 +41,7 @@ agents:
   - id: stage_02_hypothesis_factory
     module: stages/s02_hypothesis_factory.py
     entry_state: 01_INTELLIGENCE_DRAFT  # runs inside the Stage 01 executor
-    exit_state: 02_HYPOTHESIS_FORMULATED
+    exit_state: 02_HYPOTHESIS_FORMULATED | REJECTED_FEASIBILITY
     gate: economic_rationale >= 80 chars, falsification_criterion >= 30 chars
     evidence: hypotheses_persisted, top_priority_hypothesis, top_evoi_score
   - id: stage_03_economic_feasibility
@@ -61,7 +62,7 @@ agents:
   - id: stage_06_declarative_compiler
     module: stages/s06_declarative_compiler.py
     entry_state: 05_PIT_DATA_LOCKED
-    exit_state: 06_COMPILED_DAG
+    exit_state: 06_COMPILED_DAG | REJECTED_DATA_INADMISSIBLE
     gate: acyclic feature DAG, PiT-aligned inputs, cached compiled panel
   - id: stage_07_universal_research_engine
     module: stages/s07_research_engine.py
@@ -114,7 +115,7 @@ src/strategy_finder/
   calibration/    Spike-and-Recovery suite
   runtime/        live drift controller (depends on the external bot)
 migrations/       Alembic (0001 governance schema, 0002 calibration registry)
-examples/         campaign.yaml and production_manifest.yaml references
+examples/         campaign.example.yaml and production_manifest.example.yaml
 deploy/           systemd units for the worker and periodic drain
 docs/             00..15 specifications (source of truth for design)
 tests/unit/       fast, no external services
@@ -132,11 +133,17 @@ strategy-finder create-campaign --hypothesis-code FUNDING_IMBALANCE_5M
 strategy-finder run-campaign --campaign-id <uuid> --config examples/campaign.example.yaml
 
 # Data
+strategy-finder etl-binance --symbol BTCUSDT --year 2024 --month 1
 strategy-finder etl-binance-backfill --start 2024-01 --end 2024-12 --symbols-file symbols.txt
 strategy-finder ingest-exchange-info --as-of 2026-12-08
 strategy-finder etl-brl-macro --start 2024-01-01 --end 2024-12-31
 strategy-finder etl-fx --start 2024-01-01 --end 2024-12-31
 strategy-finder depth-coverage
+
+# Operations
+strategy-finder run-queue --config examples/campaign.example.yaml --until-empty
+strategy-finder ratify-prod --campaign-id <uuid> --manifest prod.yaml \
+  --signature prod.sig --identity <email> --capital-brl 50000
 
 # Validation (local only)
 ruff check src tests
