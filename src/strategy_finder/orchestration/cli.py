@@ -288,7 +288,7 @@ def calibrate(
         NotionalMarginBracket,
     )
 
-    spec = CompiledManifestSpec.model_validate(yaml.safe_load(manifest.read_text("utf-8")))
+    spec = CompiledManifestSpec.from_manifest(yaml.safe_load(manifest.read_text("utf-8")))
     real_panel = pl.read_parquet(panel)
     symbols = real_panel["symbol"].unique().to_list()
     bracket = NotionalMarginBracket(float("inf"), 0.005, 0.0, 100.0)

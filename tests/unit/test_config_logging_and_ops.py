@@ -475,7 +475,7 @@ def test_calibrate_forwards_usd_brl_and_skips_registration(
     monkeypatch.setattr(calib_mod, "SpikeAndRecoveryCalibrationSuite", _FakeSuite)
     monkeypatch.setattr(
         s06_mod.CompiledManifestSpec,
-        "model_validate",
+        "from_manifest",
         classmethod(lambda cls, value: object()),
     )
 

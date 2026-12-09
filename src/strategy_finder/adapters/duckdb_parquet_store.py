@@ -231,10 +231,20 @@ class DuckDBParquetLakehouse:
         {klines_cte},
         {marks_cte},
         books AS (
-            SELECT symbol, available_at_us, best_bid, best_ask, depth_10bps_usdt
+            -- Collapse the tick-level book to one quote per bar before the ASOF
+            -- join: a twelve-month panel otherwise sorts hundreds of millions of
+            -- bookTicker rows. Only the newest quote of a bar can win the ASOF
+            -- comparison, so collapsing first is equivalent; a bar whose quote is
+            -- still too fresh simply loses to the previous bar, exactly as before.
+            SELECT symbol,
+                   arg_max(available_at_us, timestamp_us) AS available_at_us,
+                   arg_max(best_bid, timestamp_us) AS best_bid,
+                   arg_max(best_ask, timestamp_us) AS best_ask,
+                   arg_max(depth_10bps_usdt, timestamp_us) AS depth_10bps_usdt
             FROM read_parquet($books, hive_partitioning = true, union_by_name = true)
-            WHERE timestamp_us BETWEEN ($start_us - 60000000) AND ($end_us + $offset_us)
+            WHERE timestamp_us BETWEEN ($start_us - $bar_us) AND ($end_us + $offset_us)
               AND symbol IN (SELECT symbol FROM symbols_filter)
+            GROUP BY symbol, ((timestamp_us // $bar_us) * $bar_us + $bar_us)
         ),
         fundings AS (
             SELECT symbol, available_at_us, funding_timestamp_us, last_funding_rate

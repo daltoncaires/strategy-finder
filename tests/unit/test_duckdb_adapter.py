@@ -311,6 +311,38 @@ def test_panel_without_metrics_dataset_yields_null_open_interest(tmp_path: Path)
     assert panel.height == 100
 
 
+def test_panel_picks_the_last_quote_inside_each_bar(tmp_path: Path) -> None:
+    _build_lakehouse(tmp_path)
+    base_us = int(BASE.timestamp() * 1_000_000)
+    offsets_s = [10, 100, 250, 299, 310]
+    _write(
+        tmp_path,
+        "book_ticker",
+        pl.DataFrame(
+            {
+                "timestamp_us": [base_us + s * 1_000_000 for s in offsets_s],
+                "available_at_us": [base_us + s * 1_000_000 + 50_000 for s in offsets_s],
+                "symbol": ["BTCUSDT"] * len(offsets_s),
+                "best_bid": [100.0, 100.1, 100.2, 100.3, 100.4],
+                "best_ask": [100.5, 100.6, 100.7, 100.8, 100.9],
+                "depth_10bps_usdt": [1.0, 2.0, 3.0, 4.0, 5.0],
+            }
+        ),
+    )
+    lake = DuckDBParquetLakehouse(tmp_path)
+    panel = lake.load_point_in_time_panel(
+        ["BTCUSDT"], "5m", BASE, BASE + timedelta(minutes=99), 150
+    ).collect()
+
+    first = panel.row(0, named=True)
+    # 299s is the newest quote still inside the first five-minute bar; the 310s
+    # tick belongs to the next bar.
+    assert first["best_bid"] == pytest.approx(100.3)
+    assert first["best_ask"] == pytest.approx(100.8)
+    assert first["depth_10bps_usdt"] == pytest.approx(4.0)
+    assert first["available_at_us"] <= first["decision_time_us"]
+
+
 def test_panel_prunes_unrequested_symbols(tmp_path: Path) -> None:
     _build_lakehouse(tmp_path)
     eth_path = (

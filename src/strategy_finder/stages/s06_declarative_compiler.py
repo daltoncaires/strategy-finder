@@ -112,6 +112,41 @@ class CompiledManifestSpec(BaseModel):
     maker_offset_bps: float = Field(default=0.5, ge=0.0)
     parity_verification: ParityVerificationSpec = Field(default_factory=ParityVerificationSpec)
 
+    @classmethod
+    def from_manifest(cls, document: dict[str, Any]) -> CompiledManifestSpec:
+        """Parse either the compiled spec or the full StrategyManifest v1 layout.
+
+        ``docs/02`` declares the artifact with ``universe_and_clock`` and nested
+        ``entry``/``exit`` predicates, while the compiler works on a flattened
+        view. Accepting both keeps a single source of truth: the signed manifest.
+        """
+        if "universe_filter" in document:
+            return cls.model_validate(document)
+
+        clock = document.get("universe_and_clock") or {}
+        signal = document.get("signal_and_sizing") or {}
+        entry = signal.get("entry") or {}
+        exit_ = signal.get("exit") or {}
+        mapped = {
+            "schema_version": document["schema_version"],
+            "base_cadence": clock.get("base_cadence", "5m"),
+            "decision_offset_ms": clock.get("decision_offset_ms", 150),
+            "universe_filter": (clock.get("universe_selector") or {}).get("constraints") or {},
+            "feature_dag": document["feature_dag"],
+            "signal_and_sizing": {
+                "entry_long_expr": entry["long_expr"],
+                "entry_short_expr": entry["short_expr"],
+                "exit_long_expr": exit_["long_exit_expr"],
+                "exit_short_expr": exit_["short_exit_expr"],
+                "sizing": signal.get("sizing") or {},
+            },
+            "maker_offset_bps": (document.get("execution_policy") or {}).get(
+                "maker_offset_bps", 0.5
+            ),
+            "parity_verification": document.get("parity_verification") or {},
+        }
+        return cls.model_validate(mapped)
+
 
 # ============================================================================
 # 2. Safe AST compiler (no eval)
@@ -329,7 +364,7 @@ class Stage06DeclarativeCompiler:
         raw_yaml, start_utc, end_utc = await self._manifest_store.load_campaign_manifest_yaml(
             str(ctx.campaign_id)
         )
-        spec = CompiledManifestSpec.model_validate(yaml.safe_load(raw_yaml))
+        spec = CompiledManifestSpec.from_manifest(yaml.safe_load(raw_yaml))
 
         symbols = self._lakehouse.resolve_rolling_universe(start_utc, spec.universe_filter)
         if not symbols:

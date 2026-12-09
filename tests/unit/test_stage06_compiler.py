@@ -593,3 +593,28 @@ def test_boolean_mixing_expression_and_scalar_is_rejected() -> None:
 
 def test_stage_name_is_stable() -> None:
     assert Stage06DeclarativeCompiler().stage_name == "stage_06_declarative_compiler"
+
+
+def test_from_manifest_maps_the_full_strategy_manifest_v1() -> None:
+    from pathlib import Path
+
+    import yaml
+
+    document = yaml.safe_load(
+        Path("examples/production_manifest.example.yaml").read_text("utf-8")
+    )
+    spec = CompiledManifestSpec.from_manifest(document)
+
+    assert spec.base_cadence == "5m"
+    assert spec.decision_offset_ms == 150
+    assert spec.universe_filter.max_assets == 25
+    assert spec.universe_filter.min_adv_30d_usdt == 150_000_000
+    assert spec.signal_and_sizing.entry_long_expr.startswith("funding_zscore < -2.2")
+    assert spec.signal_and_sizing.exit_long_expr.endswith("holding_bars >= 36")
+    assert spec.maker_offset_bps == 0.5
+    assert len(spec.parity_verification.test_cases) == 1
+
+
+def test_from_manifest_accepts_the_flattened_spec() -> None:
+    compiled = _spec()
+    assert CompiledManifestSpec.from_manifest(compiled.model_dump()) == compiled
