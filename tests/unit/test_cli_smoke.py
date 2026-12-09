@@ -174,9 +174,12 @@ class _FakeEngine:
 
 
 class _FakeRunner:
-    def __init__(self, repo: object, registry: object) -> None:
+    def __init__(
+        self, repo: object, registry: object, metrics: object = None
+    ) -> None:
         self.repo = repo
         self.registry = registry
+        self.metrics = metrics
 
     async def run_campaign_until_stop(self, campaign_id: UUID) -> object:
         return SimpleNamespace(
@@ -514,3 +517,28 @@ def test_ratify_prod_rejects_non_shadow_campaign(
     )
     assert result.exit_code != 0
     assert "10_ADMITTED_SHADOW" in result.output
+
+
+def test_returns_provider_prefers_stage07_winner_sidecar(tmp_path: Path) -> None:
+    import polars as pl
+
+    config = _deps_config(tmp_path)
+    config.pop("returns_parquet")
+    campaign_id = uuid4()
+    returns_dir = Path(config["returns_dir"])
+    returns_dir.mkdir(parents=True)
+    pl.DataFrame(
+        {"net_return": [0.0, 0.05, 0.05], "liquidated": [False, False, False]}
+    ).write_parquet(returns_dir / f"{campaign_id}_v000_returns.parquet")
+    pl.DataFrame(
+        {"net_return": [0.0, 0.001, 0.001], "liquidated": [False, False, False]}
+    ).write_parquet(returns_dir / f"{campaign_id}_v001_returns.parquet")
+    (returns_dir / f"{campaign_id}_winner.json").write_text(
+        '{"best_variant_index": 1, "best_variant_position": 1}', encoding="utf-8"
+    )
+
+    deps = cli._build_deps(config)
+    bundle = deps.stage08_returns_provider(SimpleNamespace(campaign_id=campaign_id))
+
+    assert bundle.matrix.shape == (3, 2)
+    assert bundle.best_variant_idx == 1

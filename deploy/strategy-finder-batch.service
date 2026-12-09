@@ -1,0 +1,22 @@
+[Unit]
+Description=Strategy Finder periodic campaign drain
+Documentation=file:///opt/strategy-finder/docs/13-stage08-implementation-and-cli-spec.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=strategy-finder
+Group=strategy-finder
+WorkingDirectory=/opt/strategy-finder
+EnvironmentFile=-/etc/strategy-finder/worker.env
+Environment=PYTHONPATH=/opt/strategy-finder/src
+ExecStart=/opt/strategy-finder/.venv/bin/python -m strategy_finder.orchestration.cli \
+    --log-json run-queue \
+    --config /etc/strategy-finder/campaign.yaml \
+    --limit 10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/strategy-finder/lakehouse /opt/strategy-finder/cache /opt/strategy-finder/returns

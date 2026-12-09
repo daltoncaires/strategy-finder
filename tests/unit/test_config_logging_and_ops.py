@@ -207,8 +207,10 @@ def test_backfill_skips_existing_partitions(
         / "month=01"
         / "part-000.parquet"
     )
+    import polars as pl
+
     existing.parent.mkdir(parents=True)
-    existing.write_bytes(b"")
+    pl.DataFrame({"timestamp_us": [1, 2, 3]}).write_parquet(existing)
 
     result = runner.invoke(
         cli.app,
@@ -222,6 +224,8 @@ def test_backfill_skips_existing_partitions(
             "BTCUSDT,ETHUSDT",
             "--lakehouse",
             str(tmp_path),
+            "--min-coverage",
+            "0",
         ],
     )
     assert result.exit_code == 0
@@ -357,7 +361,9 @@ class _QueueRepo:
 class _QueueRunner:
     seen: list[UUID] = []
 
-    def __init__(self, repo: object, registry: object) -> None:
+    def __init__(
+        self, repo: object, registry: object, metrics: object = None
+    ) -> None:
         pass
 
     async def run_campaign_until_stop(self, campaign_id: UUID) -> object:
@@ -396,7 +402,7 @@ def test_run_queue_drains_runnable_campaigns(
     )
     assert result.exit_code == 0
     assert _QueueRunner.seen == ids
-    assert len(json.loads(result.stdout)) == 2
+    assert len(json.loads(result.stdout)["campaigns"]) == 2
 
 
 def test_create_campaign_prints_uuid(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -545,5 +551,34 @@ def test_run_queue_until_empty_drains_worker_loop(
 
     assert result.exit_code == 0
     assert _QueueRunner.seen == ids
-    assert len(json.loads(result.stdout)) == 3
+    assert len(json.loads(result.stdout)["campaigns"]) == 3
     assert repo.iterations == 3
+
+
+def test_backfill_reports_incomplete_partitions(tmp_path: Path) -> None:
+    import polars as pl
+
+    path = cli._partition_path(tmp_path, "klines_1m", "BTCUSDT", 2026, 1)
+    path.parent.mkdir(parents=True)
+    pl.DataFrame({"timestamp_us": list(range(10))}).write_parquet(path)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "etl-binance-backfill",
+            "--start", "2026-01",
+            "--end", "2026-01",
+            "--symbols", "BTCUSDT",
+            "--lakehouse", str(tmp_path),
+            "--min-coverage", "0.99",
+        ],
+    )
+
+    assert result.exit_code == 0
+    summary = json.loads(result.stdout)
+    assert summary["skipped"] == ["BTCUSDT:2026-01"]
+    assert summary["missing"] == []
+    entry = summary["incomplete"][0]
+    assert entry["pair"] == "BTCUSDT:2026-01"
+    assert entry["rows"] == 10
+    assert entry["expected_rows"] == 31 * 1440

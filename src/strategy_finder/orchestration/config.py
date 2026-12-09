@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from strategy_finder.orchestration.metrics import AlertThresholds
 from strategy_finder.stages.s01_economic_intelligence import IntelligenceBrief
 
 
@@ -123,6 +124,16 @@ class CampaignConfig(BaseModel):
     macro_lakehouse_root: str | None = None
     duckdb_memory_limit: str = "4GB"
     duckdb_threads: int = Field(default=4, ge=1)
+    alert_stage_max_seconds: float = Field(default=900.0, gt=0.0)
+    alert_max_failure_rate: float = Field(default=0.05, ge=0.0, le=1.0)
+    alert_max_budget_exhaustions: int = Field(default=0, ge=0)
+
+    def alert_thresholds(self) -> AlertThresholds:
+        return AlertThresholds(
+            stage_max_seconds=self.alert_stage_max_seconds,
+            max_failure_rate=self.alert_max_failure_rate,
+            max_budget_exhaustions=self.alert_max_budget_exhaustions,
+        )
 
     @model_validator(mode="after")
     def _check_variants(self) -> CampaignConfig:

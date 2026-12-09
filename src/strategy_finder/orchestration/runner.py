@@ -18,6 +18,7 @@ from strategy_finder.domain.state_machine import (
     validate_transition,
 )
 from strategy_finder.domain.taxonomy import FailureTaxonomy
+from strategy_finder.orchestration.metrics import RunMetrics
 
 logger = structlog.get_logger(__name__)
 
@@ -72,20 +73,25 @@ class ScientificPipelineRunner:
         self,
         repo: PipelineRepository,
         stage_registry: dict[CampaignState, StageExecutor],
+        metrics: RunMetrics | None = None,
     ) -> None:
         self._repo = repo
         self._stages = stage_registry
+        self.metrics = metrics or RunMetrics()
 
     async def run_campaign_until_stop(self, campaign_id: UUID) -> CampaignContext:
         ctx = await self._repo.load_campaign(campaign_id)
+        self.metrics.campaigns += 1
         log = logger.bind(campaign_id=str(campaign_id), hypothesis_id=str(ctx.hypothesis_id))
 
         while True:
             if ctx.current_state in TERMINAL_STATES:
+                self.metrics.record_terminal(ctx.current_state.value)
                 log.info("campaign_reached_terminal_state", state=ctx.current_state.value)
                 return ctx
 
             if ctx.current_state == CampaignState.ADMITTED_SHADOW:
+                self.metrics.record_terminal(ctx.current_state.value)
                 log.info(
                     "campaign_awaiting_human_ratification",
                     state=ctx.current_state.value,
@@ -94,6 +100,7 @@ class ScientificPipelineRunner:
                 return ctx
 
             if ctx.consumed_compute_sec >= ctx.allocated_compute_budget_sec:
+                self.metrics.record_budget_exhaustion()
                 log.warning(
                     "compute_budget_exhausted",
                     consumed=ctx.consumed_compute_sec,
@@ -105,6 +112,7 @@ class ScientificPipelineRunner:
                     evidence_payload={"reason": "COMPUTE_BUDGET_EXCEEDED"},
                 )
                 ctx = await self._apply_safe_transition(ctx, outcome, actor="budget_guard")
+                self.metrics.record_terminal(ctx.current_state.value)
                 await self._repo.update_evoi_from_campaign(
                     ctx.campaign_id, ctx.current_state, outcome.failure_taxonomy
                 )
@@ -116,6 +124,7 @@ class ScientificPipelineRunner:
                     f"No executor registered for state '{ctx.current_state.value}'."
                 )
 
+            self.metrics.record_attempt(executor.stage_name)
             t0 = time.perf_counter()
             try:
                 raw = await _maybe_await(executor.execute(ctx))
@@ -131,11 +140,13 @@ class ScientificPipelineRunner:
                     elapsed_compute_sec=elapsed,
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed on any stage fault
+                self.metrics.record_failure(executor.stage_name)
                 log.exception("stage_execution_failed_closed", stage=executor.stage_name)
                 raise RuntimeError(
                     f"Critical fail-closed fault in stage {executor.stage_name}: {exc}"
                 ) from exc
 
+            self.metrics.record_success(executor.stage_name, elapsed)
             ctx = await self._apply_safe_transition(ctx, outcome, actor=executor.stage_name)
             log.info(
                 "stage_transition_committed",

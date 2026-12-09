@@ -136,3 +136,56 @@ async def test_runner_rejects_illegal_transition() -> None:
 
     with pytest.raises(IllegalStateTransitionError):
         await runner.run_campaign_until_stop(ctx.campaign_id)
+
+
+@pytest.mark.asyncio
+async def test_runner_records_metrics_for_successful_transition() -> None:
+    ctx = _ctx(CampaignState.ECONOMICALLY_QUALIFIED)
+    repo = FakeRepo(ctx)
+    stage = FakeStage(
+        "stage_10", StageOutcome(next_state=CampaignState.ADMITTED_SHADOW)
+    )
+    runner = ScientificPipelineRunner(repo, {CampaignState.ECONOMICALLY_QUALIFIED: stage})
+
+    await runner.run_campaign_until_stop(ctx.campaign_id)
+
+    snapshot = runner.metrics.snapshot()
+    assert snapshot["campaigns"] == 1
+    assert snapshot["total_attempts"] == 1
+    assert snapshot["total_failures"] == 0
+    assert snapshot["terminal_states"] == {"10_ADMITTED_SHADOW": 1}
+    assert snapshot["stages"][0]["stage"] == "stage_10"
+    assert snapshot["stages"][0]["transitions"] == 1
+
+
+@pytest.mark.asyncio
+async def test_runner_records_budget_exhaustion_metric() -> None:
+    ctx = _ctx(CampaignState.INTELLIGENCE_DRAFT, budget=10, consumed=10.0)
+    runner = ScientificPipelineRunner(FakeRepo(ctx), {})
+
+    await runner.run_campaign_until_stop(ctx.campaign_id)
+
+    snapshot = runner.metrics.snapshot()
+    assert snapshot["budget_exhaustions"] == 1
+    assert snapshot["terminal_states"] == {"INCONCLUSIVE_POWER_DEFICIT": 1}
+
+
+@pytest.mark.asyncio
+async def test_runner_records_failure_metric_before_failing_closed() -> None:
+    class _BrokenStage(FakeStage):
+        def execute(self, ctx: CampaignContext) -> StageOutcome:
+            raise RuntimeError("boom")
+
+    ctx = _ctx(CampaignState.INTELLIGENCE_DRAFT)
+    runner = ScientificPipelineRunner(
+        FakeRepo(ctx), {CampaignState.INTELLIGENCE_DRAFT: _BrokenStage("s01", StageOutcome(
+            next_state=CampaignState.HYPOTHESIS_FORMULATED
+        ))}
+    )
+
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        await runner.run_campaign_until_stop(ctx.campaign_id)
+
+    snapshot = runner.metrics.snapshot()
+    assert snapshot["total_failures"] == 1
+    assert snapshot["stages"][0]["failures"] == 1

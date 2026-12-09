@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import inspect
 import json
 import os
@@ -13,6 +14,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import numpy as np
+import structlog
 import typer
 import yaml
 
@@ -22,6 +24,8 @@ from strategy_finder.orchestration.config import (
     load_campaign_config,
 )
 from strategy_finder.orchestration.logging import configure_logging
+
+logger = structlog.get_logger(__name__)
 
 app = typer.Typer(
     name="strategy-finder",
@@ -119,6 +123,9 @@ def etl_binance_backfill(
     max_retries: int = typer.Option(3, min=0, help="Retries per symbol-month"),
     retry_backoff_sec: float = typer.Option(2.0, min=0.0, help="Exponential backoff base"),
     skip_existing: bool = typer.Option(True, help="Skip months already ingested"),
+    min_coverage: float = typer.Option(
+        0.95, min=0.0, max=1.0, help="Minimum row coverage vs. expected 1m bars"
+    ),
 ) -> None:
     """Backfill several symbols/months with retries and idempotent skips."""
     from strategy_finder.etl.binance_usdm_etl import BinanceUsdmVisionETL
@@ -168,6 +175,22 @@ def etl_binance_backfill(
             for year, month in months
             if not _partition_exists(lakehouse, "klines_1m", symbol, year, month)
         ]
+        incomplete: list[dict[str, object]] = []
+        for symbol in symbol_list:
+            for year, month in months:
+                rows = _partition_row_count(lakehouse, "klines_1m", symbol, year, month)
+                if rows is None:
+                    continue
+                expected = calendar.monthrange(year, month)[1] * 1440
+                if rows < expected * min_coverage:
+                    incomplete.append(
+                        {
+                            "pair": f"{symbol}:{year:04d}-{month:02d}",
+                            "rows": rows,
+                            "expected_rows": expected,
+                            "coverage": round(rows / expected, 6),
+                        }
+                    )
         return {
             "symbols": len(symbol_list),
             "months": len(months),
@@ -175,6 +198,7 @@ def etl_binance_backfill(
             "skipped": skipped,
             "failures": failures,
             "missing": missing,
+            "incomplete": incomplete,
         }
 
     typer.echo(json.dumps(asyncio.run(_run()), indent=2))
@@ -331,10 +355,10 @@ def _month_range(start: str, end: str) -> list[tuple[int, int]]:
     return months
 
 
-def _partition_exists(
+def _partition_path(
     lakehouse: Path, dataset: str, symbol: str, year: int, month: int
-) -> bool:
-    path = (
+) -> Path:
+    return (
         Path(lakehouse)
         / "curated_pit"
         / "exchange=binance_usdm"
@@ -344,7 +368,23 @@ def _partition_exists(
         / f"month={month:02d}"
         / "part-000.parquet"
     )
-    return path.exists()
+
+
+def _partition_exists(
+    lakehouse: Path, dataset: str, symbol: str, year: int, month: int
+) -> bool:
+    return _partition_path(lakehouse, dataset, symbol, year, month).exists()
+
+
+def _partition_row_count(
+    lakehouse: Path, dataset: str, symbol: str, year: int, month: int
+) -> int | None:
+    import polars as pl
+
+    path = _partition_path(lakehouse, dataset, symbol, year, month)
+    if not path.exists():
+        return None
+    return int(pl.scan_parquet(path).select(pl.len()).collect().item())
 
 
 def _returns_provider(cfg: CampaignConfig) -> Any:
@@ -379,6 +419,13 @@ def _returns_provider(cfg: CampaignConfig) -> Any:
             raise RuntimeError("Variant returns have different lengths; re-run Stage 07.")
         matrix = np.column_stack(series)
 
+        winner_path = Path(cfg.returns_dir) / f"{ctx.campaign_id}_winner.json"
+        if winner_path.exists():
+            payload = json.loads(winner_path.read_text(encoding="utf-8"))
+            position = int(payload.get("best_variant_position", -1))
+            if 0 <= position < matrix.shape[1]:
+                return ReturnsBundle(matrix=matrix, best_variant_idx=position)
+
         def _sharpe(column: np.ndarray) -> float:
             tail = column[1:]
             std = float(np.std(tail, ddof=1)) if tail.size > 1 else 0.0
@@ -391,6 +438,16 @@ def _returns_provider(cfg: CampaignConfig) -> Any:
         return ReturnsBundle(matrix=matrix, best_variant_idx=best)
 
     return _provider
+
+
+def _emit_run_alerts(metrics: Any, cfg: Any) -> list[dict[str, Any]]:
+    from strategy_finder.orchestration.metrics import AlertThresholds
+
+    thresholds = cfg.alert_thresholds() if hasattr(cfg, "alert_thresholds") else AlertThresholds()
+    alerts = metrics.alerts(thresholds)
+    for alert in alerts:
+        logger.warning("run_alert", **alert)
+    return alerts
 
 
 def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> Any:
@@ -591,21 +648,26 @@ def run_campaign(
     config: Path = typer.Option(..., help="Campaign dependency YAML"),
 ) -> None:
     """Execute the deterministic 10-stage pipeline until a terminal state or SHADOW."""
+    from strategy_finder.orchestration.metrics import RunMetrics
     from strategy_finder.orchestration.pipeline import build_stage_registry
     from strategy_finder.orchestration.runner import ScientificPipelineRunner
 
     cfg = load_campaign_config(config)
-    repo, engine = _make_repo(_db_url())
+    metrics = RunMetrics()
 
     async def _run() -> Any:
+        repo, engine = _make_repo(_db_url())
         try:
             deps = _build_deps(cfg, repo)
-            runner = ScientificPipelineRunner(repo, build_stage_registry(deps))
+            runner = ScientificPipelineRunner(
+                repo, build_stage_registry(deps), metrics=metrics
+            )
             return await runner.run_campaign_until_stop(UUID(campaign_id))
         finally:
             await engine.dispose()
 
     ctx = asyncio.run(_run())
+    alerts = _emit_run_alerts(metrics, cfg)
     typer.echo(
         json.dumps(
             {
@@ -613,6 +675,8 @@ def run_campaign(
                 "state": ctx.current_state.value,
                 "evidence_hash": ctx.last_evidence_hash,
                 "consumed_compute_sec": ctx.consumed_compute_sec,
+                "metrics": metrics.snapshot(),
+                "alerts": alerts,
             },
             indent=2,
         )
@@ -634,10 +698,12 @@ def run_queue(
     Use ``--until-empty`` as a worker loop: it polls the queue, drains every
     runnable campaign and exits only when the queue is empty.
     """
+    from strategy_finder.orchestration.metrics import RunMetrics
     from strategy_finder.orchestration.pipeline import build_stage_registry
     from strategy_finder.orchestration.runner import ScientificPipelineRunner
 
     cfg = load_campaign_config(config)
+    metrics = RunMetrics()
 
     async def _run() -> list[dict[str, Any]]:
         repo, engine = _make_repo(_db_url())
@@ -652,7 +718,9 @@ def run_queue(
                     break
                 for campaign_id in campaign_ids:
                     deps = _build_deps(cfg, repo)
-                    runner = ScientificPipelineRunner(repo, build_stage_registry(deps))
+                    runner = ScientificPipelineRunner(
+                        repo, build_stage_registry(deps), metrics=metrics
+                    )
                     ctx = await runner.run_campaign_until_stop(campaign_id)
                     results.append(
                         {
@@ -668,7 +736,14 @@ def run_queue(
             await engine.dispose()
         return results
 
-    typer.echo(json.dumps(asyncio.run(_run()), indent=2))
+    results = asyncio.run(_run())
+    alerts = _emit_run_alerts(metrics, cfg)
+    typer.echo(
+        json.dumps(
+            {"campaigns": results, "metrics": metrics.snapshot(), "alerts": alerts},
+            indent=2,
+        )
+    )
 
 
 @app.command("ratify-prod")

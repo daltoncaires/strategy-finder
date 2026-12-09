@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -126,6 +127,7 @@ class Stage07UniversalResearchEngine:
         survivors = [r for r in results if not r.liquidation_occurred]
         best = max(survivors, key=lambda r: r.sharpe_raw_is)
         self.last_best_variant_position = self._variants.index(best.variant_index)
+        self._persist_winner(ctx, best)
         return StageOutcome(
             next_state=CampaignState.SIMULATION_COMPLETED,
             failure_taxonomy=FailureTaxonomy.NONE,
@@ -144,6 +146,20 @@ class Stage07UniversalResearchEngine:
                 "returns_parquet_uri": best.returns_parquet_uri,
             },
         )
+
+    def _persist_winner(self, ctx: CampaignContext, best: SimulationArtifactResult) -> None:
+        """Write the winning variant so Stage 08 can reuse it across processes."""
+        payload = {
+            "campaign_id": str(ctx.campaign_id),
+            "best_variant_index": best.variant_index,
+            "best_variant_position": self._variants.index(best.variant_index),
+            "sharpe_raw_is": best.sharpe_raw_is,
+        }
+        target = self._output_dir / f"{ctx.campaign_id}_winner.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        tmp.replace(target)
 
     @staticmethod
     def _variant_payload(result: SimulationArtifactResult) -> dict[str, float | int | bool | str]:

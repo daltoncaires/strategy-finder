@@ -112,9 +112,11 @@ def test_stage09_dual_ledger_decomposition_and_gate() -> None:
     assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
 
 
-def test_stage07_records_best_variant_position_for_stage08() -> None:
+def test_stage07_records_best_variant_position_for_stage08(tmp_path) -> None:
     engine = Stage07UniversalResearchEngine(
-        MicrostructureConfig(usd_brl_initial_rate=5.5), variant_indices=[0, 5]
+        MicrostructureConfig(usd_brl_initial_rate=5.5),
+        variant_indices=[0, 5],
+        output_dir=tmp_path,
     )
     engine._loader = SimpleNamespace(load_aligned_panel=lambda campaign_id, idx: None)
     results = {
@@ -127,11 +129,16 @@ def test_stage07_records_best_variant_position_for_stage08() -> None:
 
     assert outcome.next_state == CampaignState.SIMULATION_COMPLETED
     assert engine.last_best_variant_position == 1
+    winner = (tmp_path / "c_winner.json").read_text(encoding="utf-8")
+    assert '"best_variant_position": 1' in winner
+    assert '"best_variant_index": 5' in winner
 
 
-def test_stage07_clears_winner_when_every_variant_liquidates() -> None:
+def test_stage07_clears_winner_when_every_variant_liquidates(tmp_path) -> None:
     engine = Stage07UniversalResearchEngine(
-        MicrostructureConfig(usd_brl_initial_rate=5.5), variant_indices=[0]
+        MicrostructureConfig(usd_brl_initial_rate=5.5),
+        variant_indices=[0],
+        output_dir=tmp_path,
     )
     engine._loader = SimpleNamespace(load_aligned_panel=lambda campaign_id, idx: None)
     engine._simulate_single_variant = lambda ctx, idx, lf: SimulationArtifactResult(

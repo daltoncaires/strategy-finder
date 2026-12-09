@@ -657,7 +657,8 @@ async def test_fetch_simulation_runs_and_list_runnable() -> None:
         runs = await repo.fetch_simulation_runs(campaign_id)
         assert [int(run["variant_index"]) for run in runs] == [0, 1]
         assert runs[1]["liquidation_occurred"] is True
-        runnable = await repo.list_runnable_campaigns(limit=100)
+        # The shared test database accumulates campaigns across runs; page past them.
+        runnable = await repo.list_runnable_campaigns(limit=100_000)
         assert campaign_id in runnable
     finally:
         await engine.dispose()

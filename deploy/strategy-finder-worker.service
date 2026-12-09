@@ -1,0 +1,30 @@
+[Unit]
+Description=Strategy Finder autonomous campaign worker
+Documentation=file:///opt/strategy-finder/docs/13-stage08-implementation-and-cli-spec.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=strategy-finder
+Group=strategy-finder
+WorkingDirectory=/opt/strategy-finder
+EnvironmentFile=-/etc/strategy-finder/worker.env
+Environment=PYTHONPATH=/opt/strategy-finder/src
+ExecStart=/opt/strategy-finder/.venv/bin/python -m strategy_finder.orchestration.cli \
+    --log-json run-queue \
+    --config /etc/strategy-finder/campaign.yaml \
+    --until-empty \
+    --sleep-seconds 60
+Restart=always
+RestartSec=30
+TimeoutStopSec=90
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/strategy-finder/lakehouse /opt/strategy-finder/cache /opt/strategy-finder/returns
+
+[Install]
+WantedBy=multi-user.target

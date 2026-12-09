@@ -24,8 +24,8 @@ Bootstrap:
 - `strategy-finder calibrate --register`: Executa a suíte Spike-and-Recovery e grava `calibration_registry`.
 - `strategy-finder discover-hypotheses`: Roda Estágio 01 → Estágio 02 e persiste as hipóteses ranqueadas por EVOI.
 - `strategy-finder create-campaign --hypothesis-code`: Insere a campanha em `02_HYPOTHESIS_FORMULATED` pinada na hipótese existente.
-- `strategy-finder run-campaign`: Executa o `ScientificPipelineRunner` até estado terminal ou `10_ADMITTED_SHADOW`.
-- `strategy-finder run-queue`: Percorre `list_runnable_campaigns` por `--iterations`, retomando cada campanha não terminal. Com `--until-empty`, funciona como worker: continua consultando a fila até não restar campanha executável.
+- `strategy-finder run-campaign`: Executa o `ScientificPipelineRunner` até estado terminal ou `10_ADMITTED_SHADOW`; o JSON final traz `metrics` e `alerts`.
+- `strategy-finder run-queue`: Percorre `list_runnable_campaigns` por `--iterations`, retomando cada campanha não terminal. Com `--until-empty`, funciona como worker: continua consultando a fila até não restar campanha executável. A saída é `{campaigns, metrics, alerts}`.
 
 Dados:
 - `strategy-finder etl-binance`: Ingestão PiT de um símbolo-mês (`klines_1m`, `mark_index_1m`, `index_1m`, `funding`, `book_ticker`, `metrics`, liquidações opcionais).
@@ -46,4 +46,14 @@ Governança:
 - **Custo computacional** — soma de `elapsed_sec` por campanha; compare com `allocated_compute_budget_sec`.
 - **Falhas** — eventos `campaign_reached_terminal_state` com `state` terminal e `stage_execution_failed_closed` (nível `exception`).
 
-Com `--log-json`, o destino é o `stderr` do processo e o coletor (journald, Loki, CloudWatch) indexa os campos diretamente. Não há servidor Prometheus embutido: alertas devem ser derivados desses eventos no coletor. Para operação contínua, rode `run-queue` sob um supervisor (systemd `Restart=always`), pois o processo é o worker.
+Com `--log-json`, o destino é o `stderr` do processo e o coletor (journald, Loki, CloudWatch) indexa os campos diretamente.
+
+**Métricas e alertas internos (sem Prometheus):** `orchestration/metrics.py` mantém `RunMetrics` em memória — tentativas, transições, falhas, segundos por estágio, exaustões de orçamento e estados terminais. `run-campaign` e `run-queue` incluem `metrics` e `alerts` no JSON final, e cada alerta é emitido como evento `run_alert`:
+
+| Alerta | Regra | Limiar na config |
+| --- | --- | --- |
+| `STAGE_SLOW` | maior duração de uma transição do estágio > limiar | `alert_stage_max_seconds` |
+| `STAGE_FAILURE_RATE` | falhas/tentativas > limiar | `alert_max_failure_rate` |
+| `COMPUTE_BUDGET_EXHAUSTED` | exaustões de orçamento > limiar | `alert_max_budget_exhaustions` |
+
+Para operação contínua use as unidades versionadas em `deploy/`: `strategy-finder-worker.service` (`run-queue --until-empty`, `Restart=always`) ou `strategy-finder-batch.timer` (drain a cada 15 minutos).

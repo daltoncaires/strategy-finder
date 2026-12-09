@@ -97,3 +97,9 @@ stage08_perturbed_oos_sharpe: null
 # DuckDB resource knobs for the PiT panel query.
 duckdb_memory_limit: 4GB
 duckdb_threads: 4
+
+# Internal metrics thresholds (no external metrics backend). Alerts are emitted
+# as `run_alert` structured log events and in the run-campaign/run-queue JSON.
+alert_stage_max_seconds: 900.0
+alert_max_failure_rate: 0.05
+alert_max_budget_exhaustions: 0
