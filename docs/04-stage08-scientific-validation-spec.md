@@ -168,13 +168,13 @@ O pipeline completo (Estágios 06 → 07 → 08) é executado sobre 50 realizaç
 > STRONG $\approx2{,}2$ anualizado); em outras cadências os $\theta$ devem ser
 > rederivados, pois o pulso injetado é definido em barras. **Verificação medida
 > pós-recalibração** (50 trials/regime, cadência 1h, specs alinhadas ao mecanismo
-> injetado): STRONG 15/50 = 30% (banda ≥20% ✓); HURDLE 2/50 = 4% vs banda ≥10% —
-> o constraint vinculante é o poder do DSR no SR realizado ≈1,3
+> injetado): STRONG 15/50 = 30% (banda ≥20% ✓); HURDLE 2/50 = 4% a 24 meses —
+> o constraint vinculante era o poder do DSR no SR realizado ≈1,3
 > ($\Phi(1{,}3\sqrt{2}-2{,}58)\approx23\%$ antes de PBO/perturbed), não o PBO
 > (slope cross-variant ≈ +1,0 após a correção da definição de
-> $\beta_{\text{OOS}\sim\text{IS}}$). A banda do HURDLE permanece como limite
-> inferior alvo; atingi-la exige SR realizado maior (captura cooldown-aware ou
-> span maior), não afrouxamento do gate.
+> $\beta_{\text{OOS}\sim\text{IS}}$). Re-executado com captura cooldown-aware
+> (guarda de dispersão do z + hold de 13 barras) e span de 48 meses
+> (35.040 barras de 1h): **HURDLE 5/50 = 10% (banda ≥10% ✓)**.
 
 ---
 
