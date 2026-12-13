@@ -86,3 +86,14 @@ def test_agents_documents_every_cli_command() -> None:
 
     for command in registered:
         assert f"strategy-finder {command}" in text or f"`{command}" in text, command
+
+
+def test_agents_documents_only_registered_commands() -> None:
+    import typer.main
+
+    from strategy_finder.orchestration.cli import app
+
+    registered = set(typer.main.get_command(app).commands)
+    text = AGENTS.read_text(encoding="utf-8")
+    mentioned = set(re.findall(r"strategy-finder ([a-z][a-z0-9-]*)", text))
+    assert mentioned <= registered
