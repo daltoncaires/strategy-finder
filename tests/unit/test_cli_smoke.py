@@ -922,3 +922,23 @@ def test_calibrate_rejects_mixed_cadences(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert result.exit_code != 0
     normalized = " ".join(result.output.replace("│", " ").split())
     assert "same base_cadence" in normalized
+
+
+def test_cli_module_entrypoint_prints_help() -> None:
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": str(root / "src")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "strategy_finder.orchestration.cli", "--help"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=root,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "calibrate" in proc.stdout
