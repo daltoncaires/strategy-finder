@@ -266,7 +266,8 @@ class LiveArtifactGuardController:
         if self._mode == BotExecutionMode.LOCKED_HALTED:
             return False
 
-        assert self._cusum is not None and self._slippage_mon is not None
+        if self._cusum is None or self._slippage_mon is None:
+            raise RuntimeError("LiveArtifactGuardController is not armed (no manifest loaded)")
 
         if event.current_equity_usdt > self._peak_equity_usdt:
             self._peak_equity_usdt = event.current_equity_usdt

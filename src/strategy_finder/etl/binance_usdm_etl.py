@@ -360,7 +360,8 @@ class BinanceUsdmVisionETL:
                     raise
                 last_404 = exc
         if not frames:
-            assert last_404 is not None
+            if last_404 is None:  # pragma: no cover - the loop above always sets it or raises
+                raise RuntimeError("metrics ingest produced no frames and no HTTP error")
             raise last_404
         return pl.concat(frames, how="vertical")
 

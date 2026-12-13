@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+import yaml
 
 from strategy_finder.adapters.ssh_signer import (
     CryptographicSignatureError,
@@ -237,6 +238,241 @@ async def test_page_hinkley_cusum_triggers_flatten_and_lock(
     assert (lock_dir / "art_test_cusum_001.lock").exists()
     assert len(gov_port.halted_reports) == 1
     assert gov_port.halted_reports[0]["reason_code"] == "PAGE_HINKLEY_ALPHA_DECAY"
+
+
+def _make_controller(
+    signer: SshManifestSigner, tmp_path: Path, bot_engine: FakeBotEngine | None = None
+) -> tuple[LiveArtifactGuardController, FakeGovernanceAlertPort]:
+    gov = FakeGovernanceAlertPort()
+    controller = LiveArtifactGuardController(
+        signer=signer,
+        bot_engine=bot_engine or FakeBotEngine(),
+        governance_port=gov,
+        lock_dir=tmp_path / "locks",
+    )
+    return controller, gov
+
+
+def _shadow_yaml() -> str:
+    return SAMPLE_MANIFEST_YAML.format(lifecycle_state="SHADOW_INCUBATION")
+
+
+def _event(**overrides: object) -> TradeTelemetryEvent:
+    base: dict[str, object] = {
+        "timestamp_utc": datetime.now(UTC),
+        "symbol": "BTCUSDT",
+        "expected_mid_px": 95000.0,
+        "realized_exec_px": 95005.0,
+        "side": 1,
+        "realized_slippage_bps": 0.52,
+        "net_trade_return": 0.0,
+        "current_equity_usdt": 10_000.0,
+    }
+    base.update(overrides)
+    return TradeTelemetryEvent(**base)  # type: ignore[arg-type]
+
+
+def test_controller_starts_locked_with_no_artifact(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    assert controller.mode == BotExecutionMode.LOCKED_HALTED
+    assert controller.artifact_id == ""
+
+
+def test_load_and_arm_rejects_active_safety_lock(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir(parents=True)
+    (lock_dir / "art_test_cusum_001.lock").write_text("", encoding="utf-8")
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_shadow = _shadow_yaml()
+    sig = ssh_test_signer.sign_manifest(yaml_shadow)
+    with pytest.raises(RuntimeError, match="active safety lock"):
+        controller.load_and_arm_manifest(yaml_shadow, sig, None, 10_000.0)
+
+
+def test_load_and_arm_rejects_wrong_compiler_namespace(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_shadow = _shadow_yaml()
+    sig = ssh_test_signer.sign_manifest(
+        yaml_shadow, namespace=SshManifestSigner.PRODUCTION_NAMESPACE
+    )
+    with pytest.raises(CryptographicSignatureError, match="Invalid compiler signature namespace"):
+        controller.load_and_arm_manifest(yaml_shadow, sig, None, 10_000.0)
+
+
+def test_load_and_arm_rejects_invalid_compiler_signature(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_shadow = _shadow_yaml()
+    other_sig = ssh_test_signer.sign_manifest(
+        yaml_shadow.replace("art_test_cusum_001", "art_other_001")
+    )
+    with pytest.raises(CryptographicSignatureError, match="Invalid compiler signature"):
+        controller.load_and_arm_manifest(yaml_shadow, other_sig, None, 10_000.0)
+
+
+def test_load_and_arm_rejects_wrong_ratification_namespace(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_prod = SAMPLE_MANIFEST_YAML.format(lifecycle_state="PRODUCTION")
+    compiler_sig = ssh_test_signer.sign_manifest(
+        yaml_prod, namespace=SshManifestSigner.COMPILER_NAMESPACE
+    )
+    human_sig = ssh_test_signer.sign_manifest(
+        yaml_prod,
+        signer_identity="dalton@operator",
+        namespace=SshManifestSigner.COMPILER_NAMESPACE,
+    )
+    with pytest.raises(CryptographicSignatureError, match="Invalid human ratification namespace"):
+        controller.load_and_arm_manifest(yaml_prod, compiler_sig, human_sig, 10_000.0)
+
+
+def test_load_and_arm_rejects_non_executable_lifecycle(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_candidate = SAMPLE_MANIFEST_YAML.format(lifecycle_state="CANDIDATE")
+    sig = ssh_test_signer.sign_manifest(yaml_candidate)
+    with pytest.raises(ValueError, match="not executable"):
+        controller.load_and_arm_manifest(yaml_candidate, sig, None, 10_000.0)
+
+
+def test_load_and_arm_requires_both_monitors(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    broken = _shadow_yaml().replace('metric: "SLIPPAGE_DELTA_BPS"', 'metric: "UNKNOWN_METRIC"')
+    sig = ssh_test_signer.sign_manifest(broken)
+    with pytest.raises(ValueError, match="Incomplete manifest"):
+        controller.load_and_arm_manifest(broken, sig, None, 10_000.0)
+
+
+def test_parity_signal_mismatch_blocks_startup(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    class _WrongSignalEngine(FakeBotEngine):
+        def evaluate_golden_case(
+            self, spec: CompiledManifestSpec, timestamp_utc: datetime, symbol: str
+        ) -> tuple[dict[str, float], float, str]:
+            return {"ret_1b": 0.012500}, 0.120000, "SHORT"
+
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path, _WrongSignalEngine())
+    yaml_shadow = _shadow_yaml()
+    sig = ssh_test_signer.sign_manifest(yaml_shadow)
+    with pytest.raises(RuntimeError, match="at signal"):
+        controller.load_and_arm_manifest(yaml_shadow, sig, None, 10_000.0)
+
+
+def test_parity_weight_mismatch_blocks_startup(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    class _WrongWeightEngine(FakeBotEngine):
+        def evaluate_golden_case(
+            self, spec: CompiledManifestSpec, timestamp_utc: datetime, symbol: str
+        ) -> tuple[dict[str, float], float, str]:
+            return {"ret_1b": 0.012500}, 0.500000, "LONG"
+
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path, _WrongWeightEngine())
+    yaml_shadow = _shadow_yaml()
+    sig = ssh_test_signer.sign_manifest(yaml_shadow)
+    with pytest.raises(RuntimeError, match="at target_weight"):
+        controller.load_and_arm_manifest(yaml_shadow, sig, None, 10_000.0)
+
+
+@pytest.mark.asyncio
+async def test_telemetry_on_locked_controller_is_ignored(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, gov = _make_controller(ssh_test_signer, tmp_path)
+    assert await controller.on_trade_telemetry(_event()) is False
+    assert gov.halted_reports == []
+
+
+@pytest.mark.asyncio
+async def test_drawdown_breach_locks_and_reports(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_shadow = _shadow_yaml()
+    sig = ssh_test_signer.sign_manifest(yaml_shadow)
+    controller.load_and_arm_manifest(yaml_shadow, sig, None, 10_000.0)
+
+    assert await controller.on_trade_telemetry(_event(current_equity_usdt=10_000.0)) is True
+    assert await controller.on_trade_telemetry(_event(current_equity_usdt=8_000.0)) is False
+    assert controller.mode == BotExecutionMode.LOCKED_HALTED
+    assert gov.halted_reports[0]["reason_code"] == "DRAWDOWN_LIMIT_BREACHED"
+    assert (tmp_path / "locks" / "art_test_cusum_001.lock").exists()
+
+
+@pytest.mark.asyncio
+async def test_slippage_drift_locks_and_reports(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_shadow = _shadow_yaml()
+    sig = ssh_test_signer.sign_manifest(yaml_shadow)
+    controller.load_and_arm_manifest(yaml_shadow, sig, None, 10_000.0)
+
+    healthy = True
+    for _ in range(15):
+        healthy = await controller.on_trade_telemetry(_event(realized_slippage_bps=5.0))
+        if not healthy:
+            break
+
+    assert healthy is False
+    assert controller.mode == BotExecutionMode.LOCKED_HALTED
+    assert gov.halted_reports[0]["reason_code"] == "LIVE_SLIPPAGE_DRIFT"
+
+
+def test_load_and_arm_rejects_invalid_human_signature(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_prod = SAMPLE_MANIFEST_YAML.format(lifecycle_state="PRODUCTION")
+    compiler_sig = ssh_test_signer.sign_manifest(
+        yaml_prod, namespace=SshManifestSigner.COMPILER_NAMESPACE
+    )
+    human_sig = ssh_test_signer.sign_manifest(
+        yaml_prod.replace("art_test_cusum_001", "art_other_001"),
+        signer_identity="dalton@operator",
+        namespace=SshManifestSigner.PRODUCTION_NAMESPACE,
+    )
+    with pytest.raises(CryptographicSignatureError, match="Invalid human signature"):
+        controller.load_and_arm_manifest(yaml_prod, compiler_sig, human_sig, 10_000.0)
+
+
+def test_load_and_arm_requires_golden_parity_cases(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    document = yaml.safe_load(_shadow_yaml())
+    document["parity_verification"]["test_cases"] = []
+    yaml_no_cases = yaml.safe_dump(document, sort_keys=False)
+    sig = ssh_test_signer.sign_manifest(yaml_no_cases)
+    with pytest.raises(RuntimeError, match="no golden parity cases"):
+        controller.load_and_arm_manifest(yaml_no_cases, sig, None, 10_000.0)
+
+
+@pytest.mark.asyncio
+async def test_drawdown_measured_from_updated_peak(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    controller, gov = _make_controller(ssh_test_signer, tmp_path)
+    yaml_shadow = _shadow_yaml()
+    sig = ssh_test_signer.sign_manifest(yaml_shadow)
+    controller.load_and_arm_manifest(yaml_shadow, sig, None, 10_000.0)
+
+    assert await controller.on_trade_telemetry(_event(current_equity_usdt=11_000.0)) is True
+    # 9500 is only -5% from arm equity but -13.6% from the updated peak.
+    assert await controller.on_trade_telemetry(_event(current_equity_usdt=9_500.0)) is False
+    assert gov.halted_reports[0]["reason_code"] == "DRAWDOWN_LIMIT_BREACHED"
 
 
 class _FakeManifestBuilder:
