@@ -13,6 +13,7 @@ from strategy_finder.adapters.duckdb_parquet_store import UniverseFilterSpec
 from strategy_finder.stages.s06_declarative_compiler import (
     CompiledManifestSpec,
     DagNodeSpec,
+    FeatureDagSpec,
     GoldenTestCase,
     ParityVerificationSpec,
     Stage06DeclarativeCompiler,
@@ -723,3 +724,41 @@ def test_rolling_node_without_window_param_fails_compile() -> None:
     )
     with pytest.raises(ValueError, match="missing param 'window'"):
         Stage06DeclarativeCompiler().compile_lazyframe(_panel(), spec).collect()
+
+
+def test_compile_rejects_sizing_vol_node_absent_from_dag() -> None:
+    # Defense-in-depth: the CompiledManifestSpec validator normally guarantees
+    # the vol node exists; bypass it (model_construct) to pin the compile-time
+    # guard for specs assembled without validation.
+    spec = _spec()
+    ret_node = spec.feature_dag.nodes[0]
+    spec.feature_dag = FeatureDagSpec.model_construct(warmup_bars=5, nodes=[ret_node])
+    with pytest.raises(ValueError, match="Missing volatility node"):
+        Stage06DeclarativeCompiler().compile_lazyframe(_panel(), spec).collect()
+
+
+def test_compile_rejects_non_integer_window_param() -> None:
+    # DagNodeSpec validation coerces integral params (and bools to 1), so the
+    # _int_param guard is reachable only for specs built without validation.
+    for bad_window in (2.5, True):
+        spec = _spec_with_nodes(
+            [
+                {"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"], "params": {"lag": 1}},
+                {
+                    "id": "vol_24",
+                    "op": "ROLLING_STD",
+                    "inputs": ["ret_1b"],
+                    "params": {"window": 5, "min_periods": 2},
+                },
+            ],
+            entry_long_expr="vol_24 > 0.0",
+        )
+        spec.feature_dag.nodes[1] = DagNodeSpec.model_construct(
+            id="vol_24",
+            op="ROLLING_STD",
+            inputs=["ret_1b"],
+            params={"window": bad_window, "min_periods": 2},
+            dtype="float32",
+        )
+        with pytest.raises(ValueError, match="must be an integer"):
+            Stage06DeclarativeCompiler().compile_lazyframe(_panel(), spec).collect()
