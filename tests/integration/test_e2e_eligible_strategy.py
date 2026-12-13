@@ -4,13 +4,15 @@
 campaigns reach 10_ADMITTED_SHADOW with a signed StrategyManifest.
 
 Opt-in via STRATEGY_FINDER_TEST_DB_URL (same gate as the repo live tests).
-The calibration registry entry is seeded directly (the suite itself is
-covered by its own tests); every subsequent gate executes for real.
+The calibration registry entry comes from a genuine in-test
+Spike-and-Recovery suite run (injector + compiler + engine + Stage 08
+validator, docs/04 canonical bands) whose hash is registered before the
+campaign starts; every gate then executes for real.  Runtime is a few
+minutes because the suite replays 4 regimes x 10 trials.
 """
 
 from __future__ import annotations
 
-import hashlib
 import os
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -42,10 +44,10 @@ pytestmark = pytest.mark.skipif(not DB_URL, reason="STRATEGY_FINDER_TEST_DB_URL 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 START = datetime(2026, 1, 1, tzinfo=UTC)
-END = datetime(2026, 1, 13, tzinfo=UTC)
+END = datetime(2026, 1, 31, tzinfo=UTC)
 GEN_START = datetime(2025, 12, 29, tzinfo=UTC)
 SYMBOLS = {"BTCUSDT": 100.0, "ETHUSDT": 10.0}
-FUNDING_PATTERN = [-0.002, 0.0004, 0.002, 0.0004]
+FUNDING_PATTERN = [-0.002, 0.0004, 0.0004, 0.0004, 0.002, 0.0004, 0.0004, 0.0004]
 
 
 def _funding_schedule() -> list[tuple[datetime, float]]:
@@ -72,14 +74,17 @@ def _generate_lakehouse(root: Path) -> None:
         open_us = np.arange(n_minutes, dtype=np.int64) * 60_000_000 + int(
             GEN_START.timestamp() * 1e6
         )
-        # Drift: after extreme funding, price mean-reverts for 60 minutes.
+        # Drift: after extreme funding, price mean-reverts for 30 minutes.
+        # Extremes are rare (every 32h): a circularly rolled null therefore
+        # has only ~1.5% alignment probability per episode, which is what
+        # makes the Spike-and-Recovery specificity check meaningful.
         drift = np.zeros(n_minutes)
         for f_idx, rate in enumerate(funding_rates):
             if abs(rate) < 0.002:
                 continue
             f_start = int((funding_ts_us[f_idx] - int(GEN_START.timestamp() * 1e6)) // 60_000_000)
-            for j in range(f_start, min(n_minutes, f_start + 60)):
-                drift[j] += -np.sign(rate) * 0.00025
+            for j in range(f_start, min(n_minutes, f_start + 30)):
+                drift[j] += -np.sign(rate) * 0.0005
         rets = rng.normal(0.0, 0.0008, n_minutes) + drift
         close = base_price * np.exp(np.cumsum(rets))
         open_px = np.concatenate([[base_price], close[:-1]])
@@ -285,7 +290,63 @@ async def _run_e2e(tmp_path: Path) -> dict:
 
     partition_files = sorted(lakehouse_root.rglob("*.parquet"))
     dataset_merkle_root = compute_merkle_root(partition_files)
-    calibration_hash = hashlib.sha256(b"e2e-synthetic-calibration").hexdigest()
+    # Genuine Spike-and-Recovery calibration on a 12-day slice of the same
+    # lakehouse.  Thetas were empirically calibrated to this synthetic
+    # panel's volatility/cost structure (probe-verified on this panel:
+    # theta 0.15 below the DSR hurdle, 2.4 at threshold, 3.5 strong).
+    # Bands are canonical (docs/04 §5B).
+    from strategy_finder.calibration.spike_and_recovery import (
+        CalibrationRegimeSpec,
+        SpikeAndRecoveryCalibrationSuite,
+        Stage08ValidatorAdapter,
+    )
+    from strategy_finder.stages.s07_research_engine import (
+        MicrostructureConfig,
+        NotionalMarginBracket,
+    )
+    from strategy_finder.stages.s08_scientific_validation import (
+        Stage08ScientificValidation,
+        stage08_config_for,
+    )
+
+    calib_end = datetime(2026, 1, 13, tzinfo=UTC)
+    # No universe_filter here: calibration audits the market panel itself;
+    # the campaign-universe mask is applied at campaign compile time (and
+    # covered by dedicated unit tests).
+    calib_panel = lakehouse.load_point_in_time_panel(
+        symbols=sorted(SYMBOLS),
+        cadence="5m",
+        start_utc=START,
+        end_utc=calib_end,
+        decision_offset_ms=150,
+    ).collect()
+    _bracket = NotionalMarginBracket(float("inf"), 0.005, 0.0, 20.0)
+    _suite = SpikeAndRecoveryCalibrationSuite(
+        compiler=Stage06DeclarativeCompiler(),
+        stage08_validator=Stage08ValidatorAdapter(
+            Stage08ScientificValidation(stage08_config_for("5m"))
+        ),
+        brackets_by_symbol={s: [_bracket] for s in SYMBOLS},
+        work_dir=tmp_path / "calibration_out",
+        micro_cfg=MicrostructureConfig(usd_brl_initial_rate=5.0),
+    )
+    _regimes = (
+        CalibrationRegimeSpec("NULL_NOISE_SR_0.0", 0.0, 0.0, 0.00, 0.01),
+        CalibrationRegimeSpec("SUB_HURDLE_SR_0.6", 0.6, 0.15, 0.00, 0.10),
+        CalibrationRegimeSpec("HURDLE_THRESHOLD_SR_1.0", 1.0, 2.4, 0.80, 1.00),
+        CalibrationRegimeSpec("STRONG_ALPHA_SR_1.4", 1.4, 3.5, 0.98, 1.00),
+    )
+    report = _suite.run_full_calibration(
+        calib_panel, [spec], trials_per_regime=10, regimes=_regimes
+    )
+    assert report.overall_passed, (
+        "Spike-and-Recovery suite did not certify the instrument: "
+        + "; ".join(
+            f"{r.regime_name} pass={r.pass_rate} band_ok={r.within_acceptance_band}"
+            for r in report.regimes
+        )
+    )
+    calibration_hash = report.calibration_hash
     engine = create_async_engine(DB_URL, pool_pre_ping=True)
     repo = PostgresGovernanceRepository(async_sessionmaker(engine, expire_on_commit=False))
     try:
@@ -302,7 +363,11 @@ async def _run_e2e(tmp_path: Path) -> dict:
                     "WHERE code = 'FUNDING_IMBALANCE_5M'))"
                 )
             )
-        await repo.register_calibration(calibration_hash, True, {"source": "e2e-synthetic"})
+        await repo.register_calibration(
+            calibration_hash,
+            True,
+            {"source": "spike-and-recovery-e2e", "regimes": [r.__dict__ for r in report.regimes]},
+        )
         blueprint = CandidateHypothesisBlueprint(
             code="FUNDING_IMBALANCE_5M",
             mechanism_family="FUNDING_IMBALANCE",
@@ -339,7 +404,7 @@ async def _run_e2e(tmp_path: Path) -> dict:
                 "manifest_path": str(manifest_path),
                 "cache_dir": str(tmp_path / "cache"),
                 "manifest_start_utc": "2026-01-01T00:00:00Z",
-                "manifest_end_utc": "2026-01-13T00:00:00Z",
+                "manifest_end_utc": "2026-01-31T00:00:00Z",
                 "feasibility": {
                     "initial_capital_brl": 50_000.0,
                     "usd_brl_rate": 5.0,
@@ -354,7 +419,7 @@ async def _run_e2e(tmp_path: Path) -> dict:
                     "min_notional_usdt": 5.0,
                     "adv_30d_usdt": 1e8,
                 },
-                "planned_bars": 4000,
+                "planned_bars": 9000,
                 "min_required_bars": 2000,
                 "dataset_merkle_root": dataset_merkle_root,
                 "calibration_hash": calibration_hash,

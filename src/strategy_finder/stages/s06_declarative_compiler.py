@@ -410,6 +410,7 @@ class LakehouseSourcePort(Protocol):
         start_utc: datetime,
         end_utc: datetime,
         decision_offset_ms: int,
+        universe_filter: UniverseFilterSpec | None = None,
     ) -> pl.LazyFrame: ...
 
 
@@ -507,6 +508,7 @@ class Stage06DeclarativeCompiler:
             start_utc=start_utc,
             end_utc=end_utc,
             decision_offset_ms=spec.decision_offset_ms,
+            universe_filter=spec.universe_filter,
         )
         compiled_lf = self.compile_lazyframe(pit_lf, spec)
 
@@ -615,6 +617,17 @@ class Stage06DeclarativeCompiler:
             .over("symbol")
             .alias("position_side")
         )
+
+        # Per-bar rolling-universe mask: when the lakehouse supplies
+        # universe_eligible (DuckDB panel with a UniverseFilterSpec), entries
+        # on ineligible bars are flattened to FLAT before sizing.
+        if "universe_eligible" in lf.collect_schema().names():
+            lf = lf.with_columns(
+                pl.when(pl.col("universe_eligible"))
+                .then(pl.col("position_side"))
+                .otherwise(0)
+                .alias("position_side")
+            )
 
         sz = sig.sizing
         if sz.method == "INVERSE_VOLATILITY_TARGET":

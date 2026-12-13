@@ -108,6 +108,13 @@ execution_policy:
   max_book_participation: 0.05         # Não consome mais que 5% da liquidez visível nos 3 primeiros níveis
   reduce_only_on_exit: true
 
+> **Escopo de enforcement (waiver explícito):** `max_slippage_bps` (abort IOC),
+> `max_book_participation`, `min_notional_buffer_mult`, `fallback_action`
+> (`IOC_LIMIT`/`MAKER_ONLY`) e `reduce_only_on_exit` são enforced no Stage 07.
+> `maker_timeout_ms` é enforcement do bot live (cancelamento após timeout real):
+> o simulador assume fills instantâneos estocásticos via `maker_fill_prob`, sem
+> relógio de timeout — campo parseado e validado, sem efeito no backtest.
+
 # 6. GOVERNANÇA AO VIVO, RISCO E KILL-SWITCH ESTATÍSTICO
 risk_and_killswitch:
   hard_limits:

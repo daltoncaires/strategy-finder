@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -778,6 +778,7 @@ async def test_stage06_rolling_universe_unions_rebalance_resolutions() -> None:
             start_utc: datetime,
             end_utc: datetime,
             decision_offset_ms: int,
+            universe_filter: object = None,
         ) -> pl.LazyFrame:  # noqa: E501
             self.loaded_symbols = list(symbols)
             return _panel()
@@ -882,3 +883,59 @@ def test_signal_bootstrap_smoke_returns_valid_pvalue(tmp_path: Path) -> None:
         _ctx(CampaignState.COMPILED_DAG), 0, 105_120.0, iterations=5, panel_lf=lf
     )
     assert 0.0 < p_value <= 1.0
+
+
+def test_duckdb_panel_per_bar_eligibility_mask(tmp_path: Path) -> None:
+    from strategy_finder.adapters.duckdb_parquet_store import UniverseFilterSpec
+    from tests.unit.test_duckdb_adapter import _build_lakehouse
+
+    _build_lakehouse(tmp_path)
+    lake = DuckDBParquetLakehouse(tmp_path, threads=2)
+    from tests.unit.test_duckdb_adapter import BASE as _BASE
+
+    strict = UniverseFilterSpec(
+        min_adv_30d_usdt=1e18,
+        max_spread_bps=5.0,
+        min_depth_10bps_usdt=0.0,
+        min_listing_age_days=0,
+        max_assets=10,
+    )
+    panel = lake.load_point_in_time_panel(
+        symbols=["BTCUSDT"],
+        cadence="1m",
+        start_utc=_BASE,
+        end_utc=_BASE + timedelta(days=1),
+        decision_offset_ms=150,
+        universe_filter=strict,
+    ).collect()
+    assert "universe_eligible" in panel.columns
+    assert not panel["universe_eligible"].any()
+
+    relaxed = UniverseFilterSpec(
+        min_adv_30d_usdt=1.0,
+        max_spread_bps=5.0,
+        min_depth_10bps_usdt=0.0,
+        min_listing_age_days=0,
+        max_assets=10,
+    )
+    panel2 = lake.load_point_in_time_panel(
+        symbols=["BTCUSDT"],
+        cadence="1m",
+        start_utc=_BASE,
+        end_utc=_BASE + timedelta(days=1),
+        decision_offset_ms=150,
+        universe_filter=relaxed,
+    ).collect()
+    assert panel2["universe_eligible"].any()
+
+
+def test_compiler_masks_ineligible_bars_to_flat() -> None:
+    from tests.unit.test_stage06_compiler import _panel, _spec
+
+    base = _panel().collect()
+    masked = base.with_columns((pl.int_range(0, pl.len()) <= 200).alias("universe_eligible"))
+    compiler = Stage06DeclarativeCompiler()
+    compiled = compiler.compile_lazyframe(masked.lazy(), _spec()).collect()
+    late = compiled.filter(pl.col("timestamp_us") > masked["timestamp_us"][200])
+    assert (late["position_side"] == 0).all()
+    assert (late["target_weight"] == 0).all()

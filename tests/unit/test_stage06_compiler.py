@@ -426,7 +426,9 @@ class _FakeLakehouse:
     def resolve_rolling_universe(self, as_of_utc, spec):  # noqa: ANN001
         return self.symbols
 
-    def load_point_in_time_panel(self, symbols, cadence, start_utc, end_utc, decision_offset_ms):
+    def load_point_in_time_panel(
+        self, symbols, cadence, start_utc, end_utc, decision_offset_ms, universe_filter=None
+    ):
         self.panel_calls += 1
         return _panel()
 

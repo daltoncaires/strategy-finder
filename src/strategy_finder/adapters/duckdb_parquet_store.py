@@ -159,6 +159,7 @@ class DuckDBParquetLakehouse:
         start_utc: datetime,
         end_utc: datetime,
         decision_offset_ms: int = 150,
+        universe_filter: UniverseFilterSpec | None = None,
     ) -> pl.LazyFrame:
         """Build a canonical PiT panel with zero look-ahead via ASOF joins."""
         if not symbols:
@@ -168,6 +169,36 @@ class DuckDBParquetLakehouse:
         end_us = int(end_utc.timestamp() * 1_000_000)
         offset_us = decision_offset_ms * 1_000
         bar_us = _BAR_US[cadence]
+
+        # Per-bar rolling-universe eligibility (adv30 + listing age at bar
+        # time): the compiler masks entries on ineligible bars, so the
+        # rolling universe is enforced bar-by-bar, not only at resolution
+        # dates.  Spread/depth criteria remain resolution-time filters.
+        elig_cte = ""
+        elig_select = "TRUE AS universe_eligible"
+        elig_join = ""
+        elig_params: dict[str, object] = {}
+        if universe_filter is not None:
+            elig_cte = (
+                ", eligibility AS ("
+                " SELECT symbol, bar_close_us,"
+                " (bar_close_us - MIN(bar_close_us) OVER (PARTITION BY symbol)"
+                "     >= $min_age_us"
+                " AND SUM(quote_volume) OVER ("
+                "     PARTITION BY symbol ORDER BY bar_close_us"
+                "     ROWS BETWEEN $adv_window_bars PRECEDING AND CURRENT ROW"
+                " ) / 30.0 >= $min_adv) AS universe_eligible"
+                " FROM klines)"
+            )
+            elig_select = "COALESCE(e.universe_eligible, TRUE) AS universe_eligible"
+            elig_join = (
+                "LEFT JOIN eligibility e ON e.symbol = k.symbol AND e.bar_close_us = k.bar_close_us"
+            )
+            elig_params = {
+                "min_age_us": universe_filter.min_listing_age_days * US_PER_DAY,
+                "min_adv": universe_filter.min_adv_30d_usdt,
+                "adv_window_bars": max(0, (30 * 86_400_000_000) // bar_us),
+            }
 
         has_index = self._has_dataset("index_1m")
         has_liquidations = self._has_dataset("liquidations")
@@ -269,6 +300,7 @@ class DuckDBParquetLakehouse:
         {oi_cte}
         {index_cte}
         {liq_cte}
+        {elig_cte}
         SELECT
             k.timestamp_us,
             k.decision_time_us,
@@ -300,6 +332,7 @@ class DuckDBParquetLakehouse:
                 AND f.available_at_us > (k.decision_time_us - $bar_us)
             ) AS is_funding_cut,
             o.open_interest_usdt,
+            {elig_select},
             {liq_select}
         FROM klines k
         ASOF LEFT JOIN marks m
@@ -311,6 +344,7 @@ class DuckDBParquetLakehouse:
         ASOF LEFT JOIN oi o
             ON k.symbol = o.symbol AND o.available_at_us <= k.decision_time_us
         {index_join}
+        {elig_join}
         {liq_join}
         WHERE k.kline_avail_us <= k.decision_time_us
         ORDER BY k.timestamp_us ASC, k.symbol ASC
@@ -325,6 +359,7 @@ class DuckDBParquetLakehouse:
             "bar_us": bar_us,
         }
         params.update(self._bars_params(bar_us))
+        params.update(elig_params)
         if has_index:
             params["index_1m"] = self._glob("index_1m")
         if has_liquidations:
