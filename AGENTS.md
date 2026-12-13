@@ -102,6 +102,8 @@ Operational agents (not part of the state machine):
 | Runner | `orchestration/runner.py`, `run-campaign` | one campaign to terminal/SHADOW |
 | Worker | `run-queue --until-empty`, `deploy/*.service` | drains the campaign queue |
 | Ratifier | `ratify-prod` | verifies the human SSH signature and promotes |
+| Doctor | `doctor` | read-only readiness probe (config, DB, lakehouse, signer keys) |
+| Reporter | `report` | full audit evidence chain for one campaign as JSON |
 
 ## 3. Repository map
 
@@ -141,13 +143,14 @@ strategy-finder etl-fx --start 2024-01-01 --end 2024-12-31
 strategy-finder depth-coverage
 
 # Operations
+strategy-finder doctor --config examples/campaign.example.yaml
 strategy-finder run-queue --config examples/campaign.example.yaml --until-empty
+strategy-finder report --campaign-id <uuid>
 strategy-finder ratify-prod --campaign-id <uuid> --manifest prod.yaml \
   --signature prod.sig --identity <email> --capital-brl 50000
 
 # Validation (local only)
-ruff check src tests
-pytest -q
+make verify
 STRATEGY_FINDER_TEST_DB_URL=postgresql+asyncpg://postgres:postgres@localhost:55432/strategy_finder_test \
   pytest -q --cov=strategy_finder --cov-report=term-missing
 ```

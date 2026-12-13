@@ -98,6 +98,9 @@ stage08_perturbed_oos_sharpe: null
 duckdb_memory_limit: 4GB
 duckdb_threads: 4
 duckdb_preserve_insertion_order: false
+# Load Stage 03 per-contract specs (exchangeInfo filters + market stats)
+# from the lakehouse instead of the scalar feasibility approximation.
+feasibility_from_lakehouse: false
 
 # Optional Stage 01 literature sources (mutually exclusive; omit both to use
 # the explicit `intelligence` brief above or the bundled curated catalog).

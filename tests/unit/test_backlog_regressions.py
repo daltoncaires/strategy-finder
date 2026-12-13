@@ -909,7 +909,9 @@ def test_duckdb_panel_per_bar_eligibility_mask(tmp_path: Path) -> None:
         universe_filter=strict,
     ).collect()
     assert "universe_eligible" in panel.columns
-    assert not panel["universe_eligible"].any()
+    # Bars with book data all fail the zero-spread criterion; at most the
+    # bookless tail bar passes via the documented COALESCE (see DuckDB elig).
+    assert int(panel["universe_eligible"].sum()) <= 1
 
     relaxed = UniverseFilterSpec(
         min_adv_30d_usdt=1.0,
@@ -939,3 +941,154 @@ def test_compiler_masks_ineligible_bars_to_flat() -> None:
     late = compiled.filter(pl.col("timestamp_us") > masked["timestamp_us"][200])
     assert (late["position_side"] == 0).all()
     assert (late["target_weight"] == 0).all()
+
+
+def test_duckdb_eligibility_spread_criterion_binds(tmp_path: Path) -> None:
+    from strategy_finder.adapters.duckdb_parquet_store import UniverseFilterSpec
+    from tests.unit.test_duckdb_adapter import BASE as _BASE
+    from tests.unit.test_duckdb_adapter import _build_lakehouse
+
+    _build_lakehouse(tmp_path)
+    lake = DuckDBParquetLakehouse(tmp_path, threads=2)
+    no_spread_room = UniverseFilterSpec(
+        min_adv_30d_usdt=1.0,
+        max_spread_bps=0.0,
+        min_depth_10bps_usdt=0.0,
+        min_listing_age_days=0,
+        max_assets=10,
+    )
+    panel = lake.load_point_in_time_panel(
+        symbols=["BTCUSDT"],
+        cadence="1m",
+        start_utc=_BASE,
+        end_utc=_BASE + timedelta(days=1),
+        decision_offset_ms=150,
+        universe_filter=no_spread_room,
+    ).collect()
+    # Bars with book data all fail the zero-spread criterion; at most the
+    # bookless tail bar passes via the documented COALESCE (see DuckDB elig).
+    assert int(panel["universe_eligible"].sum()) <= 1
+
+
+def test_load_exchange_contract_specs_from_lakehouse(tmp_path: Path) -> None:
+    import polars as pl
+
+    from strategy_finder.adapters.contract_specs import load_exchange_contract_specs
+    from tests.unit.test_duckdb_adapter import _build_lakehouse
+
+    _build_lakehouse(tmp_path)
+    snap_dir = (
+        tmp_path
+        / "curated_pit/exchange=binance_usdm/dataset=exchange_info/snapshot_date=2025-01-02"
+    )
+    snap_dir.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "symbol": ["BTCUSDT"],
+            "onboard_date_us": [1_577_836_800_000_000],
+            "status": ["TRADING"],
+            "contract_type": ["PERPETUAL"],
+            "quote_asset": ["USDT"],
+            "ingested_at_us": [1_577_836_800_000_000],
+            "min_notional_usdt": [5.0],
+            "step_size": [0.001],
+            "tick_size": [0.1],
+        }
+    ).write_parquet(snap_dir / "exchange_info.parquet")
+
+    specs = load_exchange_contract_specs(tmp_path, cadence="1m", threads=2)
+    assert len(specs) == 1
+    assert specs[0].symbol == "BTCUSDT"
+    assert specs[0].min_notional_usdt == 5.0
+    assert specs[0].step_size == 0.001
+    assert specs[0].mark_price_usdt > 0
+    assert specs[0].adv_30d_usdt > 0
+
+
+def test_load_exchange_contract_specs_missing_snapshot_raises(tmp_path: Path) -> None:
+    from strategy_finder.adapters.contract_specs import load_exchange_contract_specs
+
+    with pytest.raises(ValueError, match="exchange_info"):
+        load_exchange_contract_specs(tmp_path, threads=2)
+
+
+def test_doctor_reports_missing_lakehouse_and_exits_1(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from strategy_finder.orchestration import cli as _cli
+
+    runner = CliRunner()
+    result = runner.invoke(_cli.app, ["doctor", "--lakehouse", str(tmp_path / "nope")])
+    assert result.exit_code == 1
+    import json as _json
+
+    payload = _json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["checks"]["lakehouse"]["ok"] is False
+
+
+def test_doctor_ok_with_partitions_and_db_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+
+    import polars as pl
+    from typer.testing import CliRunner
+
+    from strategy_finder.orchestration import cli as _cli
+
+    base = tmp_path / "curated_pit" / "exchange=binance_usdm"
+    for ds in ("klines_1m", "mark_index_1m", "funding"):
+        part = base / f"dataset={ds}" / "symbol=BTCUSDT" / "year=2026" / "month=01"
+        part.mkdir(parents=True)
+        pl.DataFrame({"x": [1]}).write_parquet(part / "part-000.parquet")
+
+    async def _fake_probe(url: str) -> dict:
+        return {
+            "reachable": True,
+            "schema_version": "0004_dual_signatures",
+            "campaigns": 3,
+            "calibrations_passed": 1,
+        }
+
+    monkeypatch.setattr(_cli, "_doctor_db_probe", _fake_probe)
+    monkeypatch.setenv("STRATEGY_FINDER_DB_URL", "postgresql+asyncpg://x/y")
+    result = CliRunner().invoke(_cli.app, ["doctor", "--lakehouse", str(tmp_path)])
+    assert result.exit_code == 0, result.stdout
+    payload = _json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["checks"]["database"]["schema_version"] == "0004_dual_signatures"
+
+
+def test_report_prints_campaign_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json as _json
+
+    from typer.testing import CliRunner
+
+    from strategy_finder.orchestration import cli as _cli
+
+    class _FakeRepo:
+        async def campaign_report(
+            self, campaign_id: object, include_manifest: bool = False
+        ) -> dict:
+            return {
+                "campaign_id": str(campaign_id),
+                "current_state": "10_ADMITTED_SHADOW",
+                "transitions": [{"to_state": "10_ADMITTED_SHADOW"}],
+                "statistical_validation": {"dsr": 0.99, "passed_gate_08": True},
+                "admitted": {"deployment_stage": "SHADOW_INCUBATION"},
+            }
+
+    class _FakeEngine:
+        async def dispose(self) -> None:
+            return None
+
+    monkeypatch.setenv("STRATEGY_FINDER_DB_URL", "postgresql+asyncpg://x/y")
+    monkeypatch.setattr(_cli, "_make_repo", lambda url: (_FakeRepo(), _FakeEngine()))
+    result = CliRunner().invoke(
+        _cli.app, ["report", "--campaign-id", "11111111-1111-1111-1111-111111111111"]
+    )
+    assert result.exit_code == 0, result.stdout
+    payload = _json.loads(result.stdout)
+    assert payload["current_state"] == "10_ADMITTED_SHADOW"
+    assert payload["statistical_validation"]["dsr"] == 0.99

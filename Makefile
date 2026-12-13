@@ -2,7 +2,7 @@ PYTHON ?= .venv/bin/python
 COMPOSE ?= $(shell if docker compose version >/dev/null 2>&1; then echo "docker compose"; elif command -v docker-compose >/dev/null 2>&1; then echo "docker-compose"; fi)
 DB_URL ?= postgresql+asyncpg://postgres:postgres@localhost:55432/strategy_finder_test
 
-.PHONY: check-docker db-up db-down db-logs test test-integration coverage coverage-full
+.PHONY: check-docker db-up db-down db-logs test test-integration coverage coverage-full verify
 
 check-docker:
 	@docker info >/dev/null 2>&1 || { \
@@ -36,3 +36,8 @@ coverage:
 
 coverage-full: db-up
 	STRATEGY_FINDER_TEST_DB_URL='$(DB_URL)' $(PYTHON) -m pytest --cov=strategy_finder --cov-report=term-missing -q
+
+verify:
+	$(PYTHON) -m ruff check src tests
+	$(PYTHON) -m mypy src/strategy_finder
+	$(PYTHON) -m pytest -q

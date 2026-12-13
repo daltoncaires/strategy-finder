@@ -832,6 +832,96 @@ class PostgresGovernanceRepository:
             ).scalar_one()
         return UUID(str(snapshot_id))
 
+    async def campaign_report(
+        self, campaign_id: UUID, *, include_manifest: bool = False
+    ) -> dict[str, Any]:
+        """Full audit report for one campaign (transitions + gate evidence)."""
+        ctx = await self.load_campaign(campaign_id)
+        async with self._session_factory() as session:
+            transitions = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT from_state, to_state, actor, failure_taxonomy, "
+                            "evidence_hash, metadata, created_at FROM state_transition_log "
+                            "WHERE campaign_id = :cid ORDER BY log_id ASC"
+                        ),
+                        {"cid": campaign_id},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            validation = (
+                (
+                    await session.execute(
+                        text("SELECT * FROM statistical_validations WHERE campaign_id = :cid"),
+                        {"cid": campaign_id},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            qualification = (
+                (
+                    await session.execute(
+                        text("SELECT * FROM economic_qualifications WHERE campaign_id = :cid"),
+                        {"cid": campaign_id},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            admitted = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT artifact_id, manifest_sha256, deployment_stage, "
+                            "allocated_capital_brl, compiler_signer_identity, "
+                            "human_signer_identity, "
+                            f"{'manifest_yaml, ' if include_manifest else ''}"
+                            "compiler_signature_blob IS NOT NULL AS has_compiler_signature, "
+                            "human_signature_blob IS NOT NULL AS has_human_signature, "
+                            "promoted_to_prod_at, retired_at "
+                            "FROM admitted_strategies WHERE campaign_id = :cid"
+                        ),
+                        {"cid": campaign_id},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return {
+            "campaign_id": str(ctx.campaign_id),
+            "hypothesis_id": str(ctx.hypothesis_id),
+            "current_state": ctx.current_state.value,
+            "initial_capital_brl": ctx.initial_capital_brl,
+            "allocated_compute_budget_sec": ctx.allocated_compute_budget_sec,
+            "consumed_compute_sec": ctx.consumed_compute_sec,
+            "last_evidence_hash": ctx.last_evidence_hash,
+            "transitions": [
+                {
+                    **{
+                        k: row[k]
+                        for k in (
+                            "from_state",
+                            "to_state",
+                            "actor",
+                            "failure_taxonomy",
+                            "evidence_hash",
+                        )
+                    },
+                    "metadata": row["metadata"],
+                    "created_at": str(row["created_at"]),
+                }
+                for row in transitions
+            ],
+            "statistical_validation": dict(validation) if validation else None,
+            "economic_qualification": dict(qualification) if qualification else None,
+            "simulation_runs": await self.fetch_simulation_runs(campaign_id),
+            "admitted": dict(admitted) if admitted else None,
+        }
+
     async def sum_historical_trials(self, exclude_campaign_id: UUID) -> int:
         """Effective trials accumulated by *other* campaigns (docs/04 §A).
 

@@ -514,7 +514,9 @@ async def _run_e2e(tmp_path: Path) -> dict:
                 .mappings()
                 .first()
             )
+        report = await repo.campaign_report(campaign_id)
         return {
+            "report": report,
             "final_state": final_ctx.current_state,
             "transitions": [(str(a), str(b)) for a, b in transitions],
             "admitted": dict(admitted) if admitted else None,
@@ -550,6 +552,8 @@ async def test_e2e_campaign_reaches_admitted_shadow(tmp_path: Path) -> None:
         "10_ADMITTED_SHADOW",
     ):
         assert expected in tos, f"missing transition to {expected}: {tos}"
+    assert result["report"]["current_state"] == "10_ADMITTED_SHADOW"
+    assert result["report"]["admitted"]["deployment_stage"] == "SHADOW_INCUBATION"
     assert result["validation"]["passed_gate_08"] is True
     assert result["validation"]["dsr"] >= 0.95
     assert result["qualification"]["passed_gate_09"] is True

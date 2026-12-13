@@ -603,7 +603,19 @@ def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> An
     elif cfg.literature_url:
         literature_source = HttpJsonLiteratureCatalog(cfg.literature_url)
 
+    feasibility_contracts = None
+    if cfg.feasibility_from_lakehouse:
+        from strategy_finder.adapters.contract_specs import load_exchange_contract_specs
+
+        feasibility_contracts = load_exchange_contract_specs(
+            cfg.lakehouse_root,
+            cadence,
+            memory_limit=cfg.duckdb_memory_limit,
+            threads=cfg.duckdb_threads,
+        )
+
     deps = PipelineDependencies(
+        feasibility_contracts=feasibility_contracts,
         intelligence_brief=cfg.intelligence.to_brief() if cfg.intelligence else None,
         literature_source=literature_source,
         hypothesis_catalog=repo,
@@ -816,6 +828,119 @@ def run_queue(
             indent=2,
         )
     )
+
+
+async def _doctor_db_probe(url: str) -> dict[str, Any]:
+    """Read-only DB probe for `doctor`: schema version + catalog counters."""
+    from sqlalchemy import text as _text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(url, pool_pre_ping=True)
+    try:
+        async with engine.connect() as conn:
+            version = (
+                await conn.execute(_text("SELECT version_num FROM alembic_version LIMIT 1"))
+            ).scalar_one_or_none()
+            campaigns = (
+                await conn.execute(_text("SELECT COUNT(*) FROM research_campaigns"))
+            ).scalar_one()
+            calibrations = (
+                await conn.execute(
+                    _text("SELECT COUNT(*) FROM calibration_registry WHERE overall_passed")
+                )
+            ).scalar_one()
+        return {
+            "reachable": True,
+            "schema_version": version,
+            "campaigns": int(campaigns),
+            "calibrations_passed": int(calibrations),
+        }
+    finally:
+        await engine.dispose()
+
+
+@app.command("doctor")
+def doctor(
+    config: Path | None = typer.Option(None, help="Campaign YAML to validate"),
+    lakehouse: Path = typer.Option(Path("lakehouse"), help="Lakehouse root to probe"),
+) -> None:
+    """Operator readiness probe: config, DB, lakehouse partitions, signer keys.
+
+    Prints a JSON report; exits 1 when any critical check fails.  Never
+    prints credentials and never writes to the database.
+    """
+    checks: dict[str, Any] = {}
+    cfg = None
+    if config is not None:
+        try:
+            cfg = load_campaign_config(config)
+            checks["config"] = {"ok": True, "path": str(config)}
+        except Exception as exc:  # noqa: BLE001 - doctor reports, does not raise
+            checks["config"] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    else:
+        checks["config"] = {"ok": True, "detail": "not provided"}
+
+    try:
+        db_url: str | None = _db_url()
+        checks["database_url"] = {"ok": True, "detail": "configured"}
+    except RuntimeError as exc:
+        db_url = None
+        checks["database_url"] = {"ok": False, "detail": str(exc)}
+
+    if db_url is not None:
+        try:
+            checks["database"] = {"ok": True, **asyncio.run(_doctor_db_probe(db_url))}
+        except Exception as exc:  # noqa: BLE001 - reported below, exit code signals failure
+            checks["database"] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    else:
+        checks["database"] = {"ok": False, "detail": "not attempted (no URL)"}
+
+    base = Path(lakehouse) / "curated_pit" / "exchange=binance_usdm"
+    partition_counts = {
+        ds: len(list(base.glob(f"dataset={ds}/**/*.parquet")))
+        for ds in ("klines_1m", "mark_index_1m", "book_ticker", "funding", "exchange_info")
+    }
+    core_ok = all(partition_counts[ds] > 0 for ds in ("klines_1m", "mark_index_1m", "funding"))
+    checks["lakehouse"] = {"ok": core_ok, "partitions": partition_counts}
+
+    if cfg is not None:
+        signer_key = Path(cfg.signer_private_key).expanduser()
+        allowed = Path(cfg.allowed_signers).expanduser()
+        checks["signer"] = {
+            "ok": signer_key.exists() and allowed.exists(),
+            "private_key_exists": signer_key.exists(),
+            "allowed_signers_exists": allowed.exists(),
+        }
+    else:
+        checks["signer"] = {"ok": True, "detail": "not checked (no config)"}
+
+    all_ok = all(bool(c.get("ok")) for c in checks.values())
+    typer.echo(json.dumps({"ok": all_ok, "checks": checks}, indent=2, default=str))
+    if not all_ok:
+        raise typer.Exit(code=1)
+
+
+@app.command("report")
+def report(
+    campaign_id: str = typer.Option(..., help="Campaign UUID"),
+    include_manifest: bool = typer.Option(
+        False, "--include-manifest", help="Include the signed manifest YAML"
+    ),
+) -> None:
+    """Print the full audit report (transitions + gate evidence) for a campaign."""
+    repo, engine = _make_repo(_db_url())
+
+    async def _run() -> dict[str, Any]:
+        try:
+            report_data: dict[str, Any] = await repo.campaign_report(
+                UUID(campaign_id), include_manifest=include_manifest
+            )
+            return report_data
+        finally:
+            await engine.dispose()
+
+    result = asyncio.run(_run())
+    typer.echo(json.dumps(result, indent=2, default=str))
 
 
 @app.command("ratify-prod")

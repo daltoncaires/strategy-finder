@@ -126,6 +126,8 @@ class CampaignConfig(BaseModel):
     duckdb_memory_limit: str = "4GB"
     duckdb_threads: int = Field(default=4, ge=1)
     duckdb_preserve_insertion_order: bool = False
+    #: Load per-contract specs from the lakehouse for the docs/12 Stage 03 gate.
+    feasibility_from_lakehouse: bool = False
 
     @field_validator("duckdb_memory_limit")
     @classmethod

@@ -170,25 +170,39 @@ class DuckDBParquetLakehouse:
         offset_us = decision_offset_ms * 1_000
         bar_us = _BAR_US[cadence]
 
-        # Per-bar rolling-universe eligibility (adv30 + listing age at bar
-        # time): the compiler masks entries on ineligible bars, so the
-        # rolling universe is enforced bar-by-bar, not only at resolution
-        # dates.  Spread/depth criteria remain resolution-time filters.
+        # Per-bar rolling-universe eligibility (adv30 + listing age +
+        # rolling median spread/depth at bar time): the compiler masks
+        # entries on ineligible bars, so the rolling universe is enforced
+        # bar-by-bar, not only at resolution dates.  Spread/depth criteria
+        # bind only on bars with book data (COALESCE pass otherwise; the
+        # resolution-time book_stats JOIN already excludes bookless symbols).
         elig_cte = ""
         elig_select = "TRUE AS universe_eligible"
         elig_join = ""
         elig_params: dict[str, object] = {}
         if universe_filter is not None:
             elig_cte = (
-                ", eligibility AS ("
+                ", book_elig AS ("
                 " SELECT symbol, bar_close_us,"
-                " (bar_close_us - MIN(bar_close_us) OVER (PARTITION BY symbol)"
+                " MEDIAN((best_ask - best_bid) / NULLIF((best_ask + best_bid) * 0.5, 0) * 10000.0)"
+                "   OVER (PARTITION BY symbol ORDER BY bar_close_us"
+                "         ROWS BETWEEN $adv_window_bars PRECEDING AND CURRENT ROW) AS roll_spread,"
+                " MEDIAN(depth_10bps_usdt)"
+                "   OVER (PARTITION BY symbol ORDER BY bar_close_us"
+                "         ROWS BETWEEN $adv_window_bars PRECEDING AND CURRENT ROW) AS roll_depth"
+                " FROM books),"
+                " eligibility AS ("
+                " SELECT k.symbol, k.bar_close_us,"
+                " (k.bar_close_us - MIN(k.bar_close_us) OVER (PARTITION BY k.symbol)"
                 "     >= $min_age_us"
-                " AND SUM(quote_volume) OVER ("
-                "     PARTITION BY symbol ORDER BY bar_close_us"
+                " AND SUM(k.quote_volume) OVER ("
+                "     PARTITION BY k.symbol ORDER BY k.bar_close_us"
                 "     ROWS BETWEEN $adv_window_bars PRECEDING AND CURRENT ROW"
-                " ) / 30.0 >= $min_adv) AS universe_eligible"
-                " FROM klines)"
+                " ) / 30.0 >= $min_adv"
+                " AND COALESCE(b.roll_spread, 0.0) <= $max_spread"
+                " AND COALESCE(b.roll_depth, 1e18) >= $min_depth) AS universe_eligible"
+                " FROM klines k"
+                " LEFT JOIN book_elig b ON b.symbol = k.symbol AND b.bar_close_us = k.bar_close_us)"
             )
             elig_select = "COALESCE(e.universe_eligible, TRUE) AS universe_eligible"
             elig_join = (
@@ -198,6 +212,8 @@ class DuckDBParquetLakehouse:
                 "min_age_us": universe_filter.min_listing_age_days * US_PER_DAY,
                 "min_adv": universe_filter.min_adv_30d_usdt,
                 "adv_window_bars": max(0, (30 * 86_400_000_000) // bar_us),
+                "max_spread": universe_filter.max_spread_bps,
+                "min_depth": universe_filter.min_depth_10bps_usdt,
             }
 
         has_index = self._has_dataset("index_1m")
@@ -282,6 +298,7 @@ class DuckDBParquetLakehouse:
             -- comparison, so collapsing first is equivalent; a bar whose quote is
             -- still too fresh simply loses to the previous bar, exactly as before.
             SELECT symbol,
+                   ((timestamp_us // $bar_us) * $bar_us + $bar_us) AS bar_close_us,
                    arg_max(available_at_us, timestamp_us) AS available_at_us,
                    arg_max(best_bid, timestamp_us) AS best_bid,
                    arg_max(best_ask, timestamp_us) AS best_ask,

@@ -391,6 +391,14 @@ class BinanceUsdmVisionETL:
             raise RuntimeError("exchangeInfo returned no symbols")
         snapshot_date = as_of or datetime.now(UTC).date()
         ingested_us = int(datetime.now(UTC).timestamp() * 1_000_000)
+
+        def _filter_value(sym: dict[str, Any], filter_type: str, key: str) -> float | None:
+            for entry in sym.get("filters", []) or []:
+                if entry.get("filterType") == filter_type:
+                    raw = entry.get(key)
+                    return float(raw) if raw is not None else None
+            return None
+
         frame = pl.DataFrame(
             {
                 "symbol": [str(s.get("symbol", "")) for s in symbols],
@@ -399,6 +407,12 @@ class BinanceUsdmVisionETL:
                 "contract_type": [str(s.get("contractType", "")) for s in symbols],
                 "quote_asset": [str(s.get("quoteAsset", "")) for s in symbols],
                 "ingested_at_us": [ingested_us] * len(symbols),
+                # Physical contract specs for the Stage 03 per-contract gate.
+                "min_notional_usdt": [
+                    s2 for s2 in (_filter_value(s, "MIN_NOTIONAL", "notional") for s in symbols)
+                ],
+                "step_size": [_filter_value(s, "LOT_SIZE", "stepSize") for s in symbols],
+                "tick_size": [_filter_value(s, "PRICE_FILTER", "tickSize") for s in symbols],
             }
         )
         target = (
