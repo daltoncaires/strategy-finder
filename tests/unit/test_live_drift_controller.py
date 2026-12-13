@@ -412,6 +412,19 @@ async def test_drawdown_breach_locks_and_reports(
 
 
 @pytest.mark.asyncio
+async def test_telemetry_requires_armed_monitors(
+    ssh_test_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    # Unreachable through the public arm path (arming sets mode and monitors
+    # atomically and a fresh controller is LOCKED_HALTED, which returns
+    # early); pin the defensive guard against a half-armed state.
+    controller, _gov = _make_controller(ssh_test_signer, tmp_path)
+    controller._mode = BotExecutionMode.SHADOW_INCUBATION
+    with pytest.raises(RuntimeError, match="not armed"):
+        await controller.on_trade_telemetry(_event())
+
+
+@pytest.mark.asyncio
 async def test_slippage_drift_locks_and_reports(
     ssh_test_signer: SshManifestSigner, tmp_path: Path
 ) -> None:
