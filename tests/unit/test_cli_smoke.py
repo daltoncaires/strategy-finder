@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -575,3 +576,349 @@ def test_returns_provider_prefers_stage07_winner_sidecar(tmp_path: Path) -> None
 
     assert bundle.matrix.shape == (3, 2)
     assert bundle.best_variant_idx == 1
+
+
+def _doctor_lakehouse(root: Path, datasets: tuple[str, ...]) -> None:
+    for dataset in datasets:
+        part = (
+            root
+            / "curated_pit"
+            / "exchange=binance_usdm"
+            / f"dataset={dataset}"
+            / "year=2026"
+            / "part.parquet"
+        )
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"")
+
+
+def test_doctor_without_config_or_db_reports_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("STRATEGY_FINDER_DB_URL", raising=False)
+    monkeypatch.delenv("STRATEGY_FINDER_ALLOW_DEFAULT_DB_URL", raising=False)
+
+    result = runner.invoke(cli.app, ["doctor", "--lakehouse", str(tmp_path / "lake")])
+
+    assert result.exit_code == 1
+    report = json.loads(result.stdout)
+    assert report["ok"] is False
+    assert report["checks"]["config"] == {"ok": True, "detail": "not provided"}
+    assert report["checks"]["database_url"]["ok"] is False
+    assert report["checks"]["database"]["detail"] == "not attempted (no URL)"
+    assert report["checks"]["lakehouse"]["ok"] is False
+
+
+def test_doctor_unreadable_config_and_partition_counts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("STRATEGY_FINDER_DB_URL", raising=False)
+    monkeypatch.delenv("STRATEGY_FINDER_ALLOW_DEFAULT_DB_URL", raising=False)
+    lakehouse = tmp_path / "lake"
+    _doctor_lakehouse(lakehouse, ("klines_1m", "mark_index_1m", "funding"))
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "doctor",
+            "--config",
+            str(tmp_path / "missing.yaml"),
+            "--lakehouse",
+            str(lakehouse),
+        ],
+    )
+
+    assert result.exit_code == 1
+    checks = json.loads(result.stdout)["checks"]
+    assert checks["config"]["ok"] is False
+    assert checks["config"]["detail"].startswith("FileNotFoundError")
+    assert checks["lakehouse"]["ok"] is True
+    assert checks["lakehouse"]["partitions"]["klines_1m"] == 1
+
+
+def test_doctor_unreachable_db_and_missing_signer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(
+        "STRATEGY_FINDER_DB_URL", "postgresql+asyncpg://postgres:postgres@localhost:1/db"
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    example = Path(__file__).resolve().parents[2] / "examples" / "campaign.example.yaml"
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "doctor",
+            "--config",
+            str(example),
+            "--lakehouse",
+            str(tmp_path / "lake"),
+        ],
+    )
+
+    assert result.exit_code == 1
+    checks = json.loads(result.stdout)["checks"]
+    assert checks["config"]["ok"] is True
+    assert checks["database"]["ok"] is False
+    assert "detail" in checks["database"]
+    assert checks["signer"] == {
+        "ok": False,
+        "private_key_exists": False,
+        "allowed_signers_exists": False,
+    }
+
+
+def _invoke_ratify(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    repo: object,
+    manifest_text: str,
+    *,
+    signer_cls: type = _FakeSigner,
+    capital: str = "250000",
+) -> object:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(manifest_text, encoding="utf-8")
+    signature = tmp_path / "signature.txt"
+    signature.write_text("blob\n", encoding="utf-8")
+    monkeypatch.setattr(signer_mod, "SshManifestSigner", signer_cls)
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (repo, _FakeEngine()))
+
+    return runner.invoke(
+        cli.app,
+        [
+            "ratify-prod",
+            "--campaign-id",
+            CAMPAIGN_ID,
+            "--manifest",
+            str(manifest),
+            "--signature",
+            str(signature),
+            "--identity",
+            "human@example.com",
+            "--capital-brl",
+            capital,
+            "--allowed-signers",
+            str(tmp_path / "allowed_signers"),
+        ],
+    )
+
+
+_GOOD_MANIFEST = "metadata:\n  artifact_id: art_123\n  allocated_capital_brl: 250000\n"
+
+
+def _admitted_row(**overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "artifact_id": "art_123",
+        "campaign_id": UUID(CAMPAIGN_ID),
+        "manifest_yaml": _GOOD_MANIFEST,
+        "manifest_sha256": "c" * 64,
+        "compiler_signature_blob": "compiler-blob",
+        "compiler_signer_identity": "strategy-finder-compiler@local",
+        "ssh_signature_blob": "compiler-blob",
+    }
+    row.update(overrides)
+    return row
+
+
+def _row_repo(row: dict[str, object] | None) -> _FakeRepo:
+    repo = _FakeRepo()
+
+    async def _fetch(artifact_id: str) -> dict[str, object] | None:
+        return row
+
+    repo.fetch_admitted_strategy = _fetch  # type: ignore[method-assign]
+    return repo
+
+
+def test_ratify_prod_requires_artifact_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    result = _invoke_ratify(
+        monkeypatch, tmp_path, _FakeRepo(), "metadata:\n  allocated_capital_brl: 250000\n"
+    )
+    assert result.exit_code != 0
+    assert "artifact_id is required" in result.output
+
+
+def test_ratify_prod_requires_bound_capital_ceiling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _invoke_ratify(monkeypatch, tmp_path, _FakeRepo(), _GOOD_MANIFEST, capital="100000")
+    assert result.exit_code != 0
+    assert "allocated_capital_brl must be present" in result.output
+
+
+def test_ratify_prod_requires_admitted_row(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    result = _invoke_ratify(monkeypatch, tmp_path, _row_repo(None), _GOOD_MANIFEST)
+    assert result.exit_code != 0
+    assert "No admitted strategy found" in result.output
+
+
+def test_ratify_prod_rejects_artifact_of_other_campaign(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _invoke_ratify(
+        monkeypatch, tmp_path, _row_repo(_admitted_row(campaign_id=uuid4())), _GOOD_MANIFEST
+    )
+    assert result.exit_code != 0
+    assert "different campaign" in result.output
+
+
+def test_ratify_prod_rejects_digest_mismatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = _invoke_ratify(
+        monkeypatch, tmp_path, _row_repo(_admitted_row(manifest_sha256="d" * 64)), _GOOD_MANIFEST
+    )
+    assert result.exit_code != 0
+    assert "digest does not match" in result.output
+
+
+def test_ratify_prod_requires_compiler_signature(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    row = _admitted_row(compiler_signature_blob=None, ssh_signature_blob=None)
+    result = _invoke_ratify(monkeypatch, tmp_path, _row_repo(row), _GOOD_MANIFEST)
+    assert result.exit_code != 0
+    assert "no compiler signature" in result.output
+
+
+def test_ratify_prod_rejects_unverifiable_compiler_signature(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class _HumanOnlySigner(_FakeSigner):
+        def verify_manifest_signature(self, manifest_yaml: str, env: object) -> bool:
+            return getattr(env, "namespace", None) == self.PRODUCTION_NAMESPACE
+
+    result = _invoke_ratify(
+        monkeypatch,
+        tmp_path,
+        _row_repo(_admitted_row()),
+        _GOOD_MANIFEST,
+        signer_cls=_HumanOnlySigner,
+    )
+    assert result.exit_code != 0
+    assert "Stored compiler signature" in result.output
+
+
+def test_returns_provider_without_liquidated_column(tmp_path: Path) -> None:
+    import polars as pl
+
+    config = _deps_config(tmp_path)
+    config.pop("returns_parquet")
+    campaign_id = uuid4()
+    returns_dir = Path(config["returns_dir"])
+    returns_dir.mkdir(parents=True)
+    pl.DataFrame({"net_return": [0.0, 0.05, 0.05]}).write_parquet(
+        returns_dir / f"{campaign_id}_v000_returns.parquet"
+    )
+    pl.DataFrame({"net_return": [0.0, -0.01, -0.01]}).write_parquet(
+        returns_dir / f"{campaign_id}_v001_returns.parquet"
+    )
+
+    deps = cli._build_deps(config)
+    bundle = deps.stage08_returns_provider(SimpleNamespace(campaign_id=campaign_id))
+
+    assert bundle.matrix.shape == (3, 2)
+    assert bundle.best_variant_idx == 0
+
+
+def test_returns_provider_rejects_mismatched_variant_lengths(tmp_path: Path) -> None:
+    import polars as pl
+
+    config = _deps_config(tmp_path)
+    config.pop("returns_parquet")
+    campaign_id = uuid4()
+    returns_dir = Path(config["returns_dir"])
+    returns_dir.mkdir(parents=True)
+    pl.DataFrame({"net_return": [0.0, 0.05, 0.05], "liquidated": [False] * 3}).write_parquet(
+        returns_dir / f"{campaign_id}_v000_returns.parquet"
+    )
+    pl.DataFrame({"net_return": [0.0, 0.05], "liquidated": [False] * 2}).write_parquet(
+        returns_dir / f"{campaign_id}_v001_returns.parquet"
+    )
+
+    deps = cli._build_deps(config)
+    with pytest.raises(RuntimeError, match="different lengths"):
+        deps.stage08_returns_provider(SimpleNamespace(campaign_id=campaign_id))
+
+
+def test_build_deps_requires_margin_brackets(tmp_path: Path) -> None:
+    config = _deps_config(tmp_path)
+    config.pop("brackets")
+
+    with pytest.raises(ValueError, match="margin brackets"):
+        cli._build_deps(config)
+
+
+def test_build_deps_loads_feasibility_contracts_from_lakehouse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.adapters.contract_specs as specs_mod
+
+    captured: dict[str, object] = {}
+
+    def _fake_load(
+        root: object, cadence: object, memory_limit: object = None, threads: object = None
+    ) -> list[str]:
+        captured.update(root=root, cadence=cadence)
+        return ["contract-spec"]
+
+    monkeypatch.setattr(specs_mod, "load_exchange_contract_specs", _fake_load)
+    config = _deps_config(tmp_path)
+    config["feasibility_from_lakehouse"] = True
+
+    deps = cli._build_deps(config)
+
+    assert deps.feasibility_contracts == ["contract-spec"]
+    assert captured["cadence"] == "5m"
+    assert captured["root"] == config["lakehouse_root"]
+
+
+def test_emit_run_alerts_returns_alerts_with_default_thresholds() -> None:
+    seen: dict[str, object] = {}
+
+    class _Metrics:
+        def alerts(self, thresholds: object) -> list[dict[str, str]]:
+            seen["thresholds"] = thresholds
+            return [{"rule": "stage_too_slow"}]
+
+    assert cli._emit_run_alerts(_Metrics(), SimpleNamespace()) == [{"rule": "stage_too_slow"}]
+    assert seen["thresholds"] is not None
+
+    cfg = SimpleNamespace(alert_thresholds=lambda: "sentinel-thresholds")
+    assert cli._emit_run_alerts(_Metrics(), cfg) == [{"rule": "stage_too_slow"}]
+    assert seen["thresholds"] == "sentinel-thresholds"
+
+
+def test_calibrate_rejects_mixed_cadences(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import strategy_finder.stages.s06_declarative_compiler as s06_mod
+
+    cadences = iter(["5m", "1m"])
+    monkeypatch.setattr(
+        s06_mod.CompiledManifestSpec,
+        "from_manifest",
+        classmethod(lambda cls, value: SimpleNamespace(base_cadence=next(cadences))),
+    )
+    first = tmp_path / "a.yaml"
+    second = tmp_path / "b.yaml"
+    first.write_text("x: 1\n", encoding="utf-8")
+    second.write_text("x: 2\n", encoding="utf-8")
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "calibrate",
+            "--panel",
+            str(tmp_path / "panel.parquet"),
+            "--manifest",
+            str(first),
+            "--manifest",
+            str(second),
+        ],
+    )
+
+    assert result.exit_code != 0
+    normalized = " ".join(result.output.replace("│", " ").split())
+    assert "same base_cadence" in normalized
