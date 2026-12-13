@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from strategy_finder.adapters.duckdb_parquet_store import DuckDBParquetLakehouse, UniverseFilterSpec
-from strategy_finder.adapters.ssh_signer import SshManifestSigner
+from strategy_finder.adapters.ssh_signer import CryptographicSignatureError, SshManifestSigner
 from strategy_finder.domain.state_machine import (
     CampaignContext,
     CampaignState,
@@ -487,6 +488,92 @@ def test_signer_rejects_tamper_and_cross_namespace(ssh_signer: SshManifestSigner
         signature_blob=env.signature_blob,
     )
     assert not ssh_signer.verify_manifest_signature("payload-one", cross)  # type: ignore[arg-type]
+
+
+def test_signer_canonical_hashes_are_deterministic() -> None:
+    payload = {"b": 1, "a": [1, 2]}
+    shuffled = {"a": [1, 2], "b": 1}
+    assert SshManifestSigner.canonical_sha256(payload) == SshManifestSigner.canonical_sha256(
+        shuffled
+    )
+    assert len(SshManifestSigner.canonical_sha256(payload)) == 64
+    assert SshManifestSigner.compute_canonical_sha256(b"abc") == hashlib.sha256(b"abc").hexdigest()
+
+
+def test_signer_missing_private_key_fails_closed(tmp_path: Path) -> None:
+    signer = SshManifestSigner(private_key_path=tmp_path / "absent_key")
+    with pytest.raises(CryptographicSignatureError, match="Private SSH key missing"):
+        signer.sign_manifest("payload")
+
+
+def test_signer_verify_requires_allowed_signers_file(
+    ssh_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    env = ssh_signer.sign_manifest("payload")
+    verifier = SshManifestSigner(allowed_signers_file=tmp_path / "absent_signers")
+    with pytest.raises(CryptographicSignatureError, match="not configured"):
+        verifier.verify_manifest_signature("payload", env)
+
+
+def test_signer_sign_timeout_is_mapped(monkeypatch: pytest.MonkeyPatch, ssh_signer) -> None:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    def _timeout(*args: object, **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(cmd="ssh-keygen", timeout=10)
+
+    monkeypatch.setattr(signer_mod.subprocess, "run", _timeout)
+    with pytest.raises(CryptographicSignatureError, match="timed out"):
+        ssh_signer.sign_manifest("payload")
+
+
+def test_signer_verify_timeout_is_mapped(monkeypatch: pytest.MonkeyPatch, ssh_signer) -> None:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    env = ssh_signer.sign_manifest("payload")
+
+    def _timeout(*args: object, **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired(cmd="ssh-keygen", timeout=10)
+
+    monkeypatch.setattr(signer_mod.subprocess, "run", _timeout)
+    with pytest.raises(CryptographicSignatureError, match="timed out"):
+        ssh_signer.verify_manifest_signature("payload", env)
+
+
+def test_signer_sign_nonzero_exit_raises(monkeypatch: pytest.MonkeyPatch, ssh_signer) -> None:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    monkeypatch.setattr(
+        signer_mod.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stderr="boom"),
+    )
+    with pytest.raises(CryptographicSignatureError, match="sign failed"):
+        ssh_signer.sign_manifest("payload")
+
+
+def test_signer_verify_nonzero_exit_is_false(monkeypatch: pytest.MonkeyPatch, ssh_signer) -> None:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    env = ssh_signer.sign_manifest("payload")
+    monkeypatch.setattr(
+        signer_mod.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stderr="bad signature"),
+    )
+    assert ssh_signer.verify_manifest_signature("payload", env) is False
+
+
+def test_signer_missing_keygen_binary_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, ssh_signer: SshManifestSigner
+) -> None:
+    import strategy_finder.adapters.ssh_signer as signer_mod
+
+    env = ssh_signer.sign_manifest("payload")
+    monkeypatch.setattr(signer_mod.shutil, "which", lambda name: None)
+    with pytest.raises(CryptographicSignatureError, match="not found on PATH"):
+        ssh_signer.sign_manifest("payload")
+    with pytest.raises(CryptographicSignatureError, match="not found on PATH"):
+        ssh_signer.verify_manifest_signature("payload", env)
 
 
 # ---------------------------------------------------------------------------

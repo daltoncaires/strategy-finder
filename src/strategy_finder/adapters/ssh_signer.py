@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
+import shutil
+import subprocess  # nosec B404
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,11 @@ class SignedManifestEnvelope:
 
 
 class SshManifestSigner:
-    """Signs/verifies manifest bytes via ``ssh-keygen -Y sign|verify`` (Ed25519)."""
+    """Signs/verifies manifest bytes via ``ssh-keygen -Y sign|verify`` (Ed25519).
+
+    The binary is resolved with ``shutil.which`` and invoked with a fixed argv
+    list (no shell); a missing executable fails closed.
+    """
 
     COMPILER_NAMESPACE = "strategy-finder.manifest.v1"
     PRODUCTION_NAMESPACE = "strategy-finder.prod-ratification.v1"
@@ -80,12 +85,15 @@ class SshManifestSigner:
         payload_bytes: bytes,
         digest: str,
     ) -> SignedManifestEnvelope:
+        keygen = shutil.which("ssh-keygen")
+        if keygen is None:
+            raise CryptographicSignatureError("ssh-keygen executable not found on PATH")
         with tempfile.TemporaryDirectory(prefix="sf_ssh_sign_") as tmp:
             payload_file = Path(tmp) / "manifest.yaml"
             payload_file.write_bytes(payload_bytes)
-            proc = subprocess.run(
+            proc = subprocess.run(  # nosec B603
                 [
-                    "ssh-keygen",
+                    keygen,
                     "-Y",
                     "sign",
                     "-f",
@@ -128,13 +136,16 @@ class SshManifestSigner:
         if self.compute_canonical_sha256(payload_bytes) != envelope.payload_sha256:
             return False
 
+        keygen = shutil.which("ssh-keygen")
+        if keygen is None:
+            raise CryptographicSignatureError("ssh-keygen executable not found on PATH")
         with tempfile.TemporaryDirectory(prefix="sf_ssh_verify_") as tmp:
             sig_file = Path(tmp) / "manifest.yaml.sig"
             sig_file.write_text(envelope.signature_blob + os.linesep, encoding="utf-8")
             try:
-                proc = subprocess.run(
+                proc = subprocess.run(  # nosec B603
                     [
-                        "ssh-keygen",
+                        keygen,
                         "-Y",
                         "verify",
                         "-f",
