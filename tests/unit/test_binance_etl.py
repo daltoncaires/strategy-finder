@@ -123,6 +123,31 @@ async def test_funding_offsets_available_at(tmp_path: Path) -> None:
     assert frame["funding_interval_hours"].dtype == pl.Int8
 
 
+async def test_daily_metrics_propagates_non_404_errors(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Monthly archive is absent (404 -> daily fallback); daily archives 500.
+        if "/daily/metrics/" in str(request.url):
+            return httpx.Response(500, text="boom")
+        return httpx.Response(404)
+
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        await etl.ingest_monthly_metrics(SYMBOL, YEAR, MONTH)
+    assert exc_info.value.response.status_code == 500
+
+
+async def test_daily_metrics_fallback_ingests_daily_archives(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/daily/metrics/" in str(request.url):
+            return httpx.Response(200, content=_zip_csv("metrics.csv", METRICS_CSV))
+        return httpx.Response(404)
+
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=httpx.MockTransport(handler))
+    record = await etl.ingest_monthly_metrics(SYMBOL, YEAR, MONTH)
+    assert record.dataset == "metrics"
+    assert record.row_count > 0
+
+
 async def test_metrics_picks_open_interest_value(tmp_path: Path) -> None:
     record = await _etl(tmp_path).ingest_monthly_metrics(SYMBOL, YEAR, MONTH)
     frame = pl.read_parquet(record.parquet_path)
