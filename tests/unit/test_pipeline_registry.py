@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from strategy_finder.stages.s01_economic_intelligence import (
     IntelligenceBrief,
     JsonLiteratureCatalog,
 )
-from strategy_finder.stages.s03_feasibility import FeasibilityInput
+from strategy_finder.stages.s03_feasibility import ExchangeContractSpec, FeasibilityInput
 from strategy_finder.stages.s08_scientific_validation import Stage08ScientificValidation
 from strategy_finder.stages.s09_economic_qualification import BRLAccountingInputs
 
@@ -361,3 +362,226 @@ def test_stage10_receives_validation_proofs_snapshot() -> None:
         "pbo_probability": 0.01,
         "dataset_merkle_root": "sha256:abc",
     }
+
+
+def test_stage01_empty_catalog_fails_closed() -> None:
+    empty_source = SimpleNamespace(fetch_records=lambda: [])
+    deps = _deps(intelligence_brief=None, literature_source=empty_source)
+    registry = build_stage_registry(deps)
+
+    with pytest.raises(RuntimeError, match="no candidate"):
+        registry[CampaignState.INTELLIGENCE_DRAFT].execute(_CTX)
+
+
+def test_stage01_blueprint_rejects_short_falsification() -> None:
+    brief = IntelligenceBrief(
+        mechanism_family="FUNDING_IMBALANCE",
+        market_friction=(
+            "Perpetual funding payments every eight hours force crowded leveraged "
+            "carry positions to converge toward the index over time."
+        ),
+        literature_ref="TEST_REF",
+        falsification_criterion="short",
+    )
+    deps = _deps(intelligence_brief=brief, hypothesis_catalog=object())
+    registry = build_stage_registry(deps)
+
+    with pytest.raises(ValueError, match="falsification_criterion"):
+        registry[CampaignState.INTELLIGENCE_DRAFT].execute(_CTX)
+
+
+def _contract_specs(count: int) -> list[ExchangeContractSpec]:
+    return [
+        ExchangeContractSpec(
+            symbol=f"SYM{index}USDT",
+            min_notional_usdt=5.0,
+            step_size=0.001,
+            tick_size=0.1,
+            mark_price_usdt=100.0,
+            median_spread_bps=1.0,
+            bar_volatility_pct=0.005,
+            adv_30d_usdt=150_000_000.0,
+        )
+        for index in range(count)
+    ]
+
+
+def test_stage03_registry_applies_universe_profile_from_brief() -> None:
+    brief = IntelligenceBrief(
+        mechanism_family="FUNDING_IMBALANCE",
+        market_friction=(
+            "Perpetual funding payments every eight hours force crowded leveraged "
+            "carry positions to converge toward the index over time."
+        ),
+        literature_ref="TEST_REF",
+        falsification_criterion=(
+            "Funding extremes must not predict positive net returns after fees."
+        ),
+        universe_profile="SWING_SYSTEMATIC",
+    )
+    deps = _deps(intelligence_brief=brief, feasibility_contracts=_contract_specs(5))
+    registry = build_stage_registry(deps)
+
+    outcome = registry[CampaignState.HYPOTHESIS_FORMULATED].execute(_CTX)
+
+    assert outcome.next_state == CampaignState.REJECTED_FEASIBILITY
+    assert outcome.evidence_payload["reason"] == "below_universe_profile_minimum"
+    assert outcome.evidence_payload["min_universe_size"] == 20
+
+
+def test_stage03_registry_per_contract_passes_without_profile() -> None:
+    deps = _deps(feasibility_contracts=_contract_specs(5))
+    registry = build_stage_registry(deps)
+
+    outcome = registry[CampaignState.HYPOTHESIS_FORMULATED].execute(_CTX)
+
+    assert outcome.next_state == CampaignState.FEASIBILITY_PASSED
+
+
+def test_stage08_signal_bootstrap_override_reaches_validator() -> None:
+    captured: dict[str, object] = {}
+    calls: list[tuple[object, float, object]] = []
+
+    class _CapturingValidator:
+        config = SimpleNamespace(annualization_factor=252.0, bootstrap_iterations=100)
+
+        def evaluate(self, matrix: object, **kwargs: object) -> StageOutcome:
+            captured.update(kwargs)
+            return StageOutcome(next_state=CampaignState.STATISTICALLY_VALIDATED)
+
+    def _signal_bootstrap(
+        _ctx: object, variant_index: object, ann: float, iterations: object = None
+    ) -> float:
+        calls.append((variant_index, ann, iterations))
+        return 0.00125
+
+    deps = _deps(
+        stage08_validator=_CapturingValidator(),
+        stage08_variant_returns=np.zeros((20, 2)),
+        stage08_signal_bootstrap=True,
+        engine=SimpleNamespace(
+            stage_name="engine", signal_bootstrap_pvalue=_signal_bootstrap
+        ),
+    )
+
+    registry = build_stage_registry(deps)
+    registry[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
+
+    assert captured["bootstrap_pvalue_override"] == 0.00125
+    assert calls[0][0] == 0
+
+
+def test_stage08_async_historical_trials_provider() -> None:
+    captured: dict[str, object] = {}
+
+    class _CapturingValidator:
+        def evaluate(self, matrix: object, **kwargs: object) -> StageOutcome:
+            captured.update(kwargs)
+            return StageOutcome(next_state=CampaignState.STATISTICALLY_VALIDATED)
+
+    async def _provider(_ctx: object) -> int:
+        return 7
+
+    deps = _deps(
+        stage08_validator=_CapturingValidator(),
+        stage08_variant_returns=np.zeros((20, 2)),
+        stage08_historical_trials_provider=_provider,
+    )
+
+    registry = build_stage_registry(deps)
+    outcome = registry[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
+    asyncio.run(outcome)
+
+    assert captured["historical_independent_trials"] == 7
+
+
+def test_stage09_derive_without_returns_fails_closed() -> None:
+    deps = _deps()
+    registry = build_stage_registry(deps)
+
+    with pytest.raises(RuntimeError, match="refusing static placeholder"):
+        registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
+
+
+def test_stage09_rejects_cross_campaign_bundle() -> None:
+    from strategy_finder.orchestration.pipeline import ReturnsBundle
+
+    deps = _deps(
+        stage08_last_bundle=ReturnsBundle(
+            np.zeros((10, 2)), 0, campaign_id="another-campaign"
+        )
+    )
+    registry = build_stage_registry(deps)
+
+    with pytest.raises(RuntimeError, match="bound to campaign"):
+        registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
+
+
+def test_stage09_resume_reloads_stage07_returns() -> None:
+    from strategy_finder.orchestration.pipeline import ReturnsBundle
+
+    bundle = ReturnsBundle(
+        np.full((50, 2), 0.01),
+        best_variant_idx=1,
+        campaign_id=str(_CTX.campaign_id),
+    )
+    deps = _deps(stage08_returns_provider=lambda _ctx: bundle)
+    registry = build_stage_registry(deps)
+
+    outcome = registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
+
+    assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
+    assert deps.stage08_last_bundle is bundle
+
+
+def test_stage09_macro_override_wins_over_empty_series() -> None:
+    from strategy_finder.orchestration.pipeline import ReturnsBundle
+
+    bundle = ReturnsBundle(
+        np.empty((0, 2)), best_variant_idx=0, campaign_id=str(_CTX.campaign_id)
+    )
+    deps = _deps(
+        stage08_returns_provider=lambda _ctx: bundle,
+        macro_overrides={"strategy_return_usdt": 0.5},
+    )
+    registry = build_stage_registry(deps)
+
+    outcome = registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
+
+    assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
+
+
+def test_stage08_sync_historical_trials_provider() -> None:
+    captured: dict[str, object] = {}
+
+    class _CapturingValidator:
+        def evaluate(self, matrix: object, **kwargs: object) -> StageOutcome:
+            captured.update(kwargs)
+            return StageOutcome(next_state=CampaignState.STATISTICALLY_VALIDATED)
+
+    deps = _deps(
+        stage08_validator=_CapturingValidator(),
+        stage08_variant_returns=np.zeros((20, 2)),
+        stage08_historical_trials_provider=lambda _ctx: 5,
+    )
+
+    registry = build_stage_registry(deps)
+    outcome = registry[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
+
+    assert outcome.next_state == CampaignState.STATISTICALLY_VALIDATED
+    assert captured["historical_independent_trials"] == 5
+
+
+def test_stage09_resume_wraps_raw_matrix_from_provider() -> None:
+    deps = _deps(
+        stage08_returns_provider=lambda _ctx: np.full((50, 2), 0.01),
+        stage08_best_variant_idx=1,
+    )
+    registry = build_stage_registry(deps)
+
+    outcome = registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
+
+    assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
+    assert deps.stage08_last_bundle is not None
+    assert deps.stage08_last_bundle.campaign_id == str(_CTX.campaign_id)
+    assert deps.stage08_last_bundle.best_variant_idx == 1
