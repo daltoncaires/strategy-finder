@@ -1,6 +1,8 @@
 """Unit tests for Stages 02, 03, 06, 07, 09 and the BRL benchmark ETL."""
 
 import asyncio
+import dataclasses
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,7 +11,12 @@ import pytest
 from strategy_finder.domain.state_machine import CampaignState
 from strategy_finder.etl.brl_macro_etl import compute_tesouro_selic_net_return
 from strategy_finder.stages.s02_hypothesis_factory import Stage02HypothesisFactory
-from strategy_finder.stages.s03_feasibility import FeasibilityInput, Stage03EconomicFeasibility
+from strategy_finder.stages.s03_feasibility import (
+    ExchangeContractSpec,
+    FeasibilityInput,
+    Stage03EconomicFeasibility,
+    evaluate_per_contract,
+)
 from strategy_finder.stages.s07_research_engine import (
     MicrostructureConfig,
     SimulationArtifactResult,
@@ -47,6 +54,73 @@ def test_stage03_rejects_below_annual_hurdle() -> None:
     outcome = gate.execute(inp)
     assert outcome.next_state == CampaignState.REJECTED_FEASIBILITY
     assert outcome.failure_taxonomy == "BELOW_SELIC_HURDLE"
+
+
+def _feasible_input() -> FeasibilityInput:
+    return FeasibilityInput(
+        initial_capital_brl=50_000.0,
+        usd_brl_rate=5.5,
+        annual_hurdle_brl=0.1804,
+        expected_annual_gross_return_brl=0.25,
+        max_gross_leverage=2.0,
+        target_concurrent_positions=5,
+        maker_ratio=0.5,
+        median_spread_bps=1.5,
+        bar_volatility_pct=0.005,
+        avg_holding_bars=12.0,
+        min_notional_usdt=10.0,
+        adv_30d_usdt=150_000_000.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "initial_capital_brl",
+        "usd_brl_rate",
+        "annual_hurdle_brl",
+        "expected_annual_gross_return_brl",
+        "max_gross_leverage",
+        "maker_ratio",
+        "median_spread_bps",
+        "bar_volatility_pct",
+        "avg_holding_bars",
+        "min_notional_usdt",
+        "adv_30d_usdt",
+    ],
+)
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_stage03_rejects_non_finite_inputs(field: str, bad: float) -> None:
+    inp = dataclasses.replace(_feasible_input(), **{field: bad})
+    with pytest.raises(ValueError):
+        Stage03EconomicFeasibility().execute(inp)
+
+
+def test_stage03_per_contract_rejects_non_finite_inputs() -> None:
+    spec = ExchangeContractSpec(
+        symbol="BTCUSDT",
+        min_notional_usdt=5.0,
+        step_size=0.001,
+        tick_size=0.1,
+        mark_price_usdt=100.0,
+        median_spread_bps=1.0,
+        bar_volatility_pct=0.004,
+        adv_30d_usdt=250_000_000.0,
+    )
+    scalars = {
+        "initial_capital_brl": 50_000.0,
+        "usd_brl_rate": 5.5,
+        "max_gross_leverage": 2.0,
+        "target_concurrent_positions": 1,
+        "maker_ratio": 0.5,
+        "avg_holding_bars": 12.0,
+    }
+    with pytest.raises(ValueError, match="Invalid contract spec"):
+        evaluate_per_contract(
+            [dataclasses.replace(spec, mark_price_usdt=math.nan)], **scalars
+        )
+    with pytest.raises(ValueError, match="must be finite"):
+        evaluate_per_contract([spec], **{**scalars, "initial_capital_brl": math.nan})
 
 
 def test_stage06_equal_weight_sizing() -> None:

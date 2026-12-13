@@ -79,6 +79,18 @@ def evaluate_per_contract(
         raise ValueError("target_concurrent_positions must be >= 1")
     if max_gross_leverage <= 0.0 or avg_holding_bars <= 0.0:
         raise ValueError("max_gross_leverage and avg_holding_bars must be > 0")
+    # Fail-closed: NaN comparisons are all False, so non-finite scalars would
+    # otherwise pass the range checks above and approve the gate.
+    for _name, _value in (
+        ("initial_capital_brl", initial_capital_brl),
+        ("usd_brl_rate", usd_brl_rate),
+        ("max_gross_leverage", max_gross_leverage),
+        ("maker_ratio", maker_ratio),
+        ("avg_holding_bars", avg_holding_bars),
+        ("annual_hurdle_brl", annual_hurdle_brl),
+    ):
+        if _value is not None and not math.isfinite(_value):
+            raise ValueError(f"{_name} must be finite")
     if not contracts:
         return StageOutcome(
             next_state=CampaignState.REJECTED_FEASIBILITY,
@@ -99,6 +111,12 @@ def evaluate_per_contract(
             or c.adv_30d_usdt <= 0.0
             or c.median_spread_bps < 0.0
             or c.bar_volatility_pct < 0.0
+            or not math.isfinite(c.mark_price_usdt)
+            or not math.isfinite(c.step_size)
+            or not math.isfinite(c.min_notional_usdt)
+            or not math.isfinite(c.adv_30d_usdt)
+            or not math.isfinite(c.median_spread_bps)
+            or not math.isfinite(c.bar_volatility_pct)
         ):
             raise ValueError(f"Invalid contract spec for {c.symbol!r}")
         required_min = max(c.min_notional_usdt, c.step_size * c.mark_price_usdt) * (
@@ -221,6 +239,23 @@ class Stage03EconomicFeasibility:
             raise ValueError(
                 "median_spread_bps/bar_volatility_pct must be >= 0 and avg_holding_bars > 0"
             )
+        # Fail-closed: NaN comparisons are all False, so a non-finite input
+        # would otherwise sail through every range check above and pass.
+        for _field in (
+            "initial_capital_brl",
+            "usd_brl_rate",
+            "annual_hurdle_brl",
+            "expected_annual_gross_return_brl",
+            "max_gross_leverage",
+            "maker_ratio",
+            "median_spread_bps",
+            "bar_volatility_pct",
+            "avg_holding_bars",
+            "min_notional_usdt",
+            "adv_30d_usdt",
+        ):
+            if not math.isfinite(float(getattr(inp, _field))):
+                raise ValueError(f"{_field} must be finite")
         initial_usdt = (inp.initial_capital_brl / inp.usd_brl_rate) * 0.999
         usable_notional = initial_usdt * inp.max_gross_leverage * 0.85
         per_slot_usdt = usable_notional / max(1, inp.target_concurrent_positions)
