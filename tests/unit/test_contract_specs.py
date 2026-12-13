@@ -130,3 +130,29 @@ def test_loader_requires_complete_specs_present(tmp_path: Path) -> None:
     _write_lakehouse(tmp_path, info_symbol="BTCUSDT", market_symbol="ETHUSDT")
     with pytest.raises(ValueError, match="No TRADING perpetual contracts"):
         load_exchange_contract_specs(tmp_path, "5m")
+
+
+def test_loader_rejects_empty_klines_partitions(tmp_path: Path) -> None:
+    _write_lakehouse(tmp_path)
+    klines = (
+        tmp_path
+        / "curated_pit"
+        / "exchange=binance_usdm"
+        / "dataset=klines_1m"
+        / "symbol=BTCUSDT"
+        / "year=2026"
+        / "month=01"
+        / "part.parquet"
+    )
+    pl.DataFrame(
+        {"symbol": [], "timestamp_us": [], "close": [], "quote_volume": []},
+        schema={
+            "symbol": pl.Utf8,
+            "timestamp_us": pl.Int64,
+            "close": pl.Float64,
+            "quote_volume": pl.Float64,
+        },
+    ).write_parquet(klines)
+
+    with pytest.raises(ValueError, match="No klines_1m partitions"):
+        load_exchange_contract_specs(tmp_path, "5m")
