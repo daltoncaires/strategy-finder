@@ -270,7 +270,11 @@ class Stage08ScientificValidation:
         best_variant_idx: int = 0,
         historical_independent_trials: int = 0,
         perturbed_oos_sharpe: float | None = None,
+        bootstrap_pvalue_override: float | None = None,
     ) -> StageOutcome:
+        """``bootstrap_pvalue_override`` carries a signal-level stationary
+        bootstrap p-value computed by Stage 07 replay (docs/04 §4 algorithm);
+        when supplied it replaces the returns-level null in Gate 8.3."""
         """Run all statistical gates and return a StageOutcome."""
         matrix = np.asarray(variant_returns, dtype=np.float64)
         if matrix.ndim != 2 or matrix.shape[0] < 10 or matrix.shape[1] < 1:
@@ -316,11 +320,22 @@ class Stage08ScientificValidation:
             embargo_bars=self.config.embargo_bars,
             ann_factor=self.config.annualization_factor,
         )
-        p_val = compute_stationary_block_bootstrap_pvalue(
-            best_ret,
-            iterations=self.config.bootstrap_iterations,
-            ann_factor=self.config.annualization_factor,
-        )
+        if bootstrap_pvalue_override is not None:
+            if not math.isfinite(float(bootstrap_pvalue_override)) or not (
+                0.0 <= float(bootstrap_pvalue_override) <= 1.0
+            ):
+                return StageOutcome(
+                    next_state=CampaignState.REJECTED_STATISTICAL,
+                    failure_taxonomy=FailureTaxonomy.BOOTSTRAP_NULL_NOT_REJECTED,
+                    evidence_payload={"reason": "non_finite_signal_bootstrap_pvalue"},
+                )
+            p_val = float(bootstrap_pvalue_override)
+        else:
+            p_val = compute_stationary_block_bootstrap_pvalue(
+                best_ret,
+                iterations=self.config.bootstrap_iterations,
+                ann_factor=self.config.annualization_factor,
+            )
         full_evidence: dict[str, object] = {
             "dsr": float(dsr),
             "k_eff": float(k_eff),

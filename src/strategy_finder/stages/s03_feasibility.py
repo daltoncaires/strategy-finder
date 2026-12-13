@@ -56,6 +56,7 @@ def evaluate_per_contract(
     min_notional_safety_mult: float = 1.25,
     edge_to_friction_ratio: float = 2.0,
     max_adv_participation: float = 0.005,
+    min_universe_size: int | None = None,
 ) -> StageOutcome:
     """Per-contract feasibility gate (docs/12 §1 steps 1-3).
 
@@ -107,6 +108,17 @@ def evaluate_per_contract(
         if per_slot_usdt >= required_min and within_capacity:
             tradable.append(c)
 
+    if min_universe_size is not None and len(tradable) < min_universe_size:
+        return StageOutcome(
+            next_state=CampaignState.REJECTED_FEASIBILITY,
+            failure_taxonomy=FailureTaxonomy.INSUFFICIENT_CAPACITY,
+            evidence_payload={
+                "reason": "below_universe_profile_minimum",
+                "tradable_contracts_count": len(tradable),
+                "min_universe_size": min_universe_size,
+                "per_slot_usdt": round(per_slot_usdt, 2),
+            },
+        )
     if len(tradable) < target_concurrent_positions:
         return StageOutcome(
             next_state=CampaignState.REJECTED_FEASIBILITY,
@@ -172,6 +184,7 @@ class Stage03EconomicFeasibility:
         inp: FeasibilityInput,
         *,
         initial_capital_brl: float | None = None,
+        min_universe_size: int | None = None,
     ) -> StageOutcome:
         return evaluate_per_contract(
             contracts,
@@ -184,6 +197,7 @@ class Stage03EconomicFeasibility:
             maker_ratio=inp.maker_ratio,
             avg_holding_bars=inp.avg_holding_bars,
             annual_hurdle_brl=inp.annual_hurdle_brl,
+            min_universe_size=min_universe_size,
         )
 
     def execute(self, inp: FeasibilityInput) -> StageOutcome:

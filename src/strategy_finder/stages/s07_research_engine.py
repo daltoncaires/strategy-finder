@@ -527,6 +527,83 @@ class Stage07UniversalResearchEngine:
         mm = notionals * mmr[asset_idx, tier_idx] - ma[asset_idx, tier_idx]
         return float(np.sum(np.maximum(0.0, mm)))
 
+    def signal_bootstrap_pvalue(
+        self,
+        ctx: CampaignContext,
+        variant_index: int,
+        ann_factor: float,
+        *,
+        iterations: int = 2000,
+        seed: int = 42,
+        panel_lf: pl.LazyFrame | None = None,
+    ) -> float:
+        """Gate 8.3 signal-level null (docs/04 §4): stationary-block resample
+        of the *target-weight signal* (same time indices across symbols,
+        geometric blocks with mean length estimated from signal
+        autocorrelation), recomputing net returns by full Stage 07 replay
+        (fees/funding/slippage included) for each permuted signal.
+
+        Expensive by construction (one simulation per iteration); callers
+        opt in explicitly.  Returns (1 + #{SR_null >= SR_obs}) / (B + 1).
+        """
+        if panel_lf is None:
+            if self._loader is None:
+                raise RuntimeError("Signal bootstrap requires a PiT panel loader.")
+            panel_lf = self._loader.load_aligned_panel(str(ctx.campaign_id), variant_index)
+
+        def _ann_sharpe(result: SimulationArtifactResult) -> float:
+            series = result.step_returns
+            if series is None or len(series) < 3:
+                return 0.0
+            tail = series[1:]
+            std = float(np.std(tail, ddof=1))
+            if std <= 1e-12 or not np.isfinite(std):
+                return 0.0
+            return float(np.mean(tail) / std * np.sqrt(ann_factor))
+
+        base = self._simulate_single_variant(ctx, variant_index, panel_lf, write_returns=False)
+        observed = _ann_sharpe(base)
+        prepared = self._prepare_panel(panel_lf)
+        timestamps_sorted = np.sort(prepared["timestamp_us"].unique().to_numpy())
+        n = len(timestamps_sorted)
+        if n < 20:
+            return 1.0
+        weights = self._to_matrix(
+            prepared,
+            "target_weight",
+            list(prepared["symbol"].unique(maintain_order=True)),
+            timestamps_sorted.astype(np.int64),
+        )
+        from strategy_finder.stages.s08_scientific_validation import estimate_block_length
+
+        mean_len = float(estimate_block_length(weights.mean(axis=1)))
+        p_new = 1.0 / mean_len
+        rng = np.random.default_rng(seed)
+
+        symbols_list = list(prepared["symbol"].unique(maintain_order=True))
+        sym_to_idx = {s: i for i, s in enumerate(symbols_list)}
+        row_ts = prepared["timestamp_us"].to_numpy()
+        row_tidx = np.searchsorted(timestamps_sorted, row_ts)
+        row_sidx = prepared["symbol"].replace_strict(sym_to_idx).to_numpy()
+        base_panel = prepared.drop("target_weight")
+        exceed = 0
+        for _ in range(iterations):
+            idx = np.empty(n, dtype=np.int64)
+            pos = int(rng.integers(0, n))
+            for i in range(n):
+                idx[i] = pos
+                pos = (pos + 1) % n if rng.random() >= p_new else int(rng.integers(0, n))
+            permuted_flat = weights[idx][row_tidx, row_sidx]
+            panel2 = base_panel.with_columns(
+                pl.Series("target_weight", permuted_flat.astype(np.float64))
+            ).sort(["symbol", "timestamp_us"])
+            null_result = self._simulate_single_variant(
+                ctx, variant_index, panel2.lazy(), write_returns=False
+            )
+            if _ann_sharpe(null_result) >= observed:
+                exceed += 1
+        return float((exceed + 1) / (iterations + 1))
+
     def perturbed_winner_sharpe(
         self,
         ctx: CampaignContext,

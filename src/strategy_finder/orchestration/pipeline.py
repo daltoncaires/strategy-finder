@@ -17,6 +17,7 @@ from strategy_finder.domain.state_machine import (
 )
 from strategy_finder.domain.taxonomy import MechanismFamily
 from strategy_finder.stages.s01_economic_intelligence import (
+    UNIVERSE_PROFILES,
     IntelligenceBrief,
     LiteratureSource,
     Stage01EconomicIntelligence,
@@ -102,6 +103,10 @@ class PipelineDependencies:
     #: static ``stage08_historical_trials`` override is 0.
     stage08_historical_trials_provider: Callable[[CampaignContext], int] | None = None
     stage08_perturbed_oos_sharpe: float | None = None
+    #: Opt-in Gate 8.3 signal-level bootstrap via Stage 07 replay (docs/04 §4).
+    #: Expensive (one simulation per iteration); default is the returns-level
+    #: stationary bootstrap inside Stage 08.
+    stage08_signal_bootstrap: bool = False
     stage08_embargo_bars: int | None = None
     target_cadence: str | None = None
     stage08_returns_provider: Callable[[CampaignContext], np.ndarray | ReturnsBundle] | None = None
@@ -204,10 +209,13 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
     def _run_stage03(ctx: CampaignContext) -> StageOutcome:
         if deps.feasibility_contracts:
             ctx_capital = float(getattr(ctx, "initial_capital_brl", 0.0) or 0.0)
+            profile = getattr(deps.intelligence_brief, "universe_profile", None)
+            min_universe = UNIVERSE_PROFILES[profile][0] if profile in UNIVERSE_PROFILES else None
             return s03.execute_per_contract(
                 deps.feasibility_contracts,
                 deps.feasibility_input,
                 initial_capital_brl=ctx_capital or None,
+                min_universe_size=min_universe,
             )
         return s03.execute(deps.feasibility_input)
 
@@ -267,12 +275,30 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
                 )
             )
 
+        bootstrap_override: float | None = None
+        if deps.stage08_signal_bootstrap:
+            signal_bootstrap = getattr(deps.engine, "signal_bootstrap_pvalue", None)
+            if signal_bootstrap is not None:
+                variants_sb = getattr(deps.engine, "_variants", None)
+                variant_index_sb = (
+                    variants_sb[best_idx]
+                    if variants_sb is not None and 0 <= best_idx < len(variants_sb)
+                    else best_idx
+                )
+                bootstrap_override = signal_bootstrap(
+                    ctx,
+                    variant_index_sb,
+                    validator.config.annualization_factor,
+                    iterations=validator.config.bootstrap_iterations,
+                )
+
         def _finish(historical: int) -> StageOutcome:
             outcome = validator.evaluate(
                 matrix,
                 best_variant_idx=best_idx,
                 historical_independent_trials=historical,
                 perturbed_oos_sharpe=perturbed,
+                bootstrap_pvalue_override=bootstrap_override,
             )
             for key in ("dsr", "pbo", "median_oos_sharpe"):
                 if key in outcome.evidence_payload:

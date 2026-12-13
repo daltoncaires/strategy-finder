@@ -822,3 +822,63 @@ async def test_stage06_rolling_universe_unions_rebalance_resolutions() -> None:
     # +30d = Dec14 <= Jan20 -> 2 resolutions; +60d = Jan13 <= Jan20 -> 3).
     assert len(lakehouse.calls) >= 2
     assert lakehouse.loaded_symbols == ["BTCUSDT", "ETHUSDT"]
+
+
+def test_universe_profile_minimum_rejects_thin_universe() -> None:
+    outcome = evaluate_per_contract(
+        [_contract("BTCUSDT")],
+        initial_capital_brl=50_000.0,
+        usd_brl_rate=5.0,
+        max_gross_leverage=2.0,
+        target_concurrent_positions=1,
+        maker_ratio=0.5,
+        avg_holding_bars=25.0,
+        min_universe_size=20,
+    )
+    assert outcome.next_state == CampaignState.REJECTED_FEASIBILITY
+    assert outcome.evidence_payload["reason"] == "below_universe_profile_minimum"
+
+
+def test_catalog_carries_universe_profiles() -> None:
+    from strategy_finder.stages.s01_economic_intelligence import CuratedMechanismCatalog
+
+    profiles = {
+        r.mechanism_family.value: r.universe_profile
+        for r in CuratedMechanismCatalog().fetch_records()
+    }
+    assert profiles["ORDERBOOK_IMBALANCE"] == "HFT_MICROSTRUCTURE"
+    assert profiles["CROSS_SECTIONAL_MOMENTUM"] == "CROSS_SECTIONAL"
+    assert profiles["FUNDING_IMBALANCE"] == "SWING_SYSTEMATIC"
+
+
+def test_signal_bootstrap_smoke_returns_valid_pvalue(tmp_path: Path) -> None:
+    rows = 60
+    ts = np.arange(rows, dtype=np.int64) * 300_000_000 + 1_700_000_000_000_000
+    rng = np.random.default_rng(0)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.002, rows)))
+    half = close * 0.00005
+    lf = pl.DataFrame(
+        {
+            "timestamp_us": ts,
+            "decision_time_us": ts + 150_000,
+            "available_at_us": ts + 50_000,
+            "symbol": ["BTCUSDT"] * rows,
+            "mark_price": close,
+            "mark_high": close * 1.001,
+            "mark_low": close * 0.999,
+            "best_bid": close - half,
+            "best_ask": close + half,
+            "depth_10bps_usdt": np.full(rows, 250_000.0),
+            "realized_vol_bar": np.full(rows, 0.002),
+            "funding_rate": np.zeros(rows),
+            "is_funding_cut": np.zeros(rows, dtype=bool),
+            "target_weight": np.where(np.arange(rows) % 10 < 5, 0.5, -0.5),
+        }
+    ).lazy()
+    engine = Stage07UniversalResearchEngine(
+        MicrostructureConfig(usd_brl_initial_rate=5.5), output_dir=tmp_path
+    )
+    p_value = engine.signal_bootstrap_pvalue(
+        _ctx(CampaignState.COMPILED_DAG), 0, 105_120.0, iterations=5, panel_lf=lf
+    )
+    assert 0.0 < p_value <= 1.0

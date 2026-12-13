@@ -12,6 +12,13 @@ import httpx
 from strategy_finder.domain.state_machine import CampaignState, StageOutcome
 from strategy_finder.domain.taxonomy import FailureTaxonomy, MechanismFamily
 
+#: docs/01 strategy-archetype universe breadth (min, max assets).
+UNIVERSE_PROFILES: dict[str, tuple[int, int]] = {
+    "HFT_MICROSTRUCTURE": (8, 15),
+    "SWING_SYSTEMATIC": (20, 30),
+    "CROSS_SECTIONAL": (40, 60),
+}
+
 
 @dataclass(frozen=True)
 class IntelligenceBrief:
@@ -25,6 +32,7 @@ class IntelligenceBrief:
     expected_holding_bars: tuple[int, int] = (12, 36)
     required_features: tuple[str, ...] = ("close",)
     planned_variant_count_m: int = 1
+    universe_profile: str | None = None
 
     def __post_init__(self) -> None:
         MechanismFamily(self.mechanism_family)  # raises ValueError if unknown
@@ -41,6 +49,8 @@ class IntelligenceBrief:
             raise ValueError("required_features must be non-empty")
         if self.planned_variant_count_m < 1:
             raise ValueError("planned_variant_count_m must be >= 1")
+        if self.universe_profile is not None and self.universe_profile not in UNIVERSE_PROFILES:
+            raise ValueError(f"unknown universe_profile: {self.universe_profile!r}")
 
     @property
     def family(self) -> MechanismFamily:
@@ -59,6 +69,7 @@ class LiteratureRecord:
     expected_holding_bars: tuple[int, int] = (12, 36)
     required_features: tuple[str, ...] = ("close",)
     planned_variant_count_m: int = 1
+    universe_profile: str | None = None
 
     def __post_init__(self) -> None:
         if not self.market_friction.strip() or not self.falsification_criterion.strip():
@@ -74,6 +85,8 @@ class LiteratureRecord:
             raise ValueError("required_features must be non-empty")
         if self.planned_variant_count_m < 1:
             raise ValueError("planned_variant_count_m must be >= 1")
+        if self.universe_profile is not None and self.universe_profile not in UNIVERSE_PROFILES:
+            raise ValueError(f"unknown universe_profile: {self.universe_profile!r}")
 
 
 class LiteratureSource:
@@ -102,6 +115,7 @@ class CuratedMechanismCatalog(LiteratureSource):
                 "Funding z-score extremes must not predict positive net returns after fees."
             ),
             literature_ref="BINANCE_USDM_FUNDING_RATE_SCHEDULE",
+            universe_profile="SWING_SYSTEMATIC",
             expected_holding_bars=(8, 24),
             required_features=("last_funding_rate", "mark_price"),
             planned_variant_count_m=4,
@@ -116,6 +130,7 @@ class CuratedMechanismCatalog(LiteratureSource):
                 "Liquidation bursts must not predict mean reversion beyond round-trip costs."
             ),
             literature_ref="BINANCE_USDM_LIQUIDATION_STREAM",
+            universe_profile="SWING_SYSTEMATIC",
             expected_holding_bars=(2, 12),
             required_features=(
                 "liquidation_buy_usdt",
@@ -134,6 +149,7 @@ class CuratedMechanismCatalog(LiteratureSource):
                 "Basis deviation must not converge faster than the carry hurdle."
             ),
             literature_ref="BINANCE_USDM_MARK_PRICE_INDEX",
+            universe_profile="SWING_SYSTEMATIC",
             expected_holding_bars=(24, 96),
             required_features=("mark_price", "index_price"),
             planned_variant_count_m=3,
@@ -148,6 +164,7 @@ class CuratedMechanismCatalog(LiteratureSource):
                 "OI divergence must not improve risk-adjusted returns out of sample."
             ),
             literature_ref="BINANCE_USDM_OPEN_INTEREST_METRICS",
+            universe_profile="SWING_SYSTEMATIC",
             expected_holding_bars=(12, 48),
             required_features=("open_interest_usdt", "close"),
             planned_variant_count_m=3,
@@ -163,6 +180,7 @@ class CuratedMechanismCatalog(LiteratureSource):
                 "Regime filters must not raise the Sharpe ratio above the DSR hurdle."
             ),
             literature_ref="BINANCE_USDM_REALIZED_VOLATILITY",
+            universe_profile="SWING_SYSTEMATIC",
             expected_holding_bars=(24, 72),
             required_features=("close",),
             planned_variant_count_m=3,
@@ -177,6 +195,7 @@ class CuratedMechanismCatalog(LiteratureSource):
                 "Cross-sectional ranking must not beat equal weight after turnover costs."
             ),
             literature_ref="BINANCE_USDM_UNIVERSE_RETURNS",
+            universe_profile="CROSS_SECTIONAL",
             expected_holding_bars=(24, 96),
             required_features=("close",),
             planned_variant_count_m=4,
@@ -191,6 +210,7 @@ class CuratedMechanismCatalog(LiteratureSource):
                 "Book imbalance must not predict the next-bar return after spread costs."
             ),
             literature_ref="BINANCE_USDM_BOOK_TICKER",
+            universe_profile="HFT_MICROSTRUCTURE",
             expected_holding_bars=(1, 6),
             required_features=("best_bid", "best_ask"),
             planned_variant_count_m=4,
@@ -250,6 +270,10 @@ def _records_from_payload(payload: Any) -> list[LiteratureRecord]:
         features = tuple(str(feature).strip() for feature in raw_features if str(feature).strip())
         if not features:
             raise ValueError(f"Literature record {index} has empty required_features.")
+        profile_raw = item.get("universe_profile")
+        universe_profile = None if profile_raw is None else str(profile_raw)
+        if universe_profile is not None and universe_profile not in UNIVERSE_PROFILES:
+            raise ValueError(f"Literature record {index} has unknown universe_profile.")
         variant_count = _strict_int(item.get("planned_variant_count_m", 1))
         if variant_count < 1:
             raise ValueError(f"Literature record {index} has invalid planned_variant_count_m.")
@@ -263,6 +287,7 @@ def _records_from_payload(payload: Any) -> list[LiteratureRecord]:
                 expected_holding_bars=(lower, upper),
                 required_features=features,
                 planned_variant_count_m=variant_count,
+                universe_profile=universe_profile,
             )
         )
     return records
@@ -324,6 +349,7 @@ class Stage01EconomicIntelligence:
                 "expected_holding_bars": list(brief.expected_holding_bars),
                 "required_features": list(brief.required_features),
                 "planned_variant_count_m": brief.planned_variant_count_m,
+                "universe_profile": brief.universe_profile,
             },
         )
 
@@ -347,6 +373,7 @@ class Stage01EconomicIntelligence:
                 expected_holding_bars=record.expected_holding_bars,
                 required_features=record.required_features,
                 planned_variant_count_m=record.planned_variant_count_m,
+                universe_profile=record.universe_profile,
             )
             for record in catalog.fetch_records()
             if record.mechanism_family not in excluded
