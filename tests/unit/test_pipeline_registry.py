@@ -325,3 +325,39 @@ def test_stage08_ignores_out_of_range_stage07_position() -> None:
     build_stage_registry(deps)[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
 
     assert captured["best_variant_idx"] == 1
+
+
+def test_stage10_receives_validation_proofs_snapshot() -> None:
+    class _Stage10:
+        stage_name = "stage10"
+
+        def __init__(self) -> None:
+            self.provider = None
+
+        def set_validation_proofs_provider(self, provider: object) -> None:
+            self.provider = provider
+
+        def execute(self, _ctx: object) -> StageOutcome:
+            return StageOutcome(next_state=CampaignState.ADMITTED_SHADOW)
+
+    stage10 = _Stage10()
+    deps = _deps(
+        stage10=stage10,
+        last_gate_evidence={
+            "dsr": 0.99,
+            "pbo": 0.01,
+            "oos_sharpe": None,
+            "dataset_merkle_root": "sha256:abc",
+            "unrelated_key": 1,
+        },
+    )
+
+    registry = build_stage_registry(deps)
+    registry[CampaignState.ECONOMICALLY_QUALIFIED].execute(_CTX)
+
+    assert stage10.provider is not None
+    assert stage10.provider(_CTX) == {
+        "deflated_sharpe_ratio": 0.99,
+        "pbo_probability": 0.01,
+        "dataset_merkle_root": "sha256:abc",
+    }
