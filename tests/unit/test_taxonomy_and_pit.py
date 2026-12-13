@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -10,7 +11,11 @@ import numpy as np
 import pytest
 
 from strategy_finder.domain.state_machine import CampaignState, StageOutcome
-from strategy_finder.domain.taxonomy import FailureTaxonomy, MechanismFamily
+from strategy_finder.domain.taxonomy import (
+    FAILURE_UPDATE_WEIGHTS,
+    FailureTaxonomy,
+    MechanismFamily,
+)
 from strategy_finder.etl.merkle import compute_merkle_root
 from strategy_finder.stages.s01_economic_intelligence import Stage01EconomicIntelligence
 from strategy_finder.stages.s04_campaign_designer import (
@@ -25,17 +30,35 @@ from strategy_finder.stages.s07_research_engine import (
 from strategy_finder.stages.s10_decision_knowledge import Stage10DecisionKnowledge
 
 
-def _migration_ddl() -> str:
-    root = Path(__file__).resolve().parents[2]
-    return (root / "migrations/versions/0001_initial_governance_schema.py").read_text("utf-8")
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
 
 
-def test_taxonomy_enums_match_migration_ddl() -> None:
-    ddl = _migration_ddl()
-    for item in FailureTaxonomy:
-        assert f"'{item.value}'" in ddl, item.value
-    for family in MechanismFamily:
-        assert f"'{family.value}'" in ddl, family.value
+def _ddl_enum_values(text: str, type_name: str) -> set[str]:
+    match = re.search(rf"CREATE TYPE {type_name} AS ENUM \((.*?)\)", text, re.DOTALL)
+    assert match, f"{type_name} not found in DDL"
+    return set(re.findall(r"'([^']+)'", match.group(1)))
+
+
+def test_taxonomy_enums_match_migration_ddl_and_docs05() -> None:
+    # AGENTS.md invariant 3: Python enums, Alembic DDL and docs/05 must agree.
+    migration = (_repo_root() / "migrations/versions/0001_initial_governance_schema.py").read_text(
+        "utf-8"
+    )
+    docs05 = (_repo_root() / "docs/05-postgres-governance-schema-and-evoi.md").read_text("utf-8")
+
+    for type_name, enum in (
+        ("mechanism_family_enum", MechanismFamily),
+        ("failure_taxonomy_enum", FailureTaxonomy),
+        ("campaign_state_enum", CampaignState),
+    ):
+        expected = {item.value for item in enum}
+        assert _ddl_enum_values(migration, type_name) == expected, type_name
+        assert _ddl_enum_values(docs05, type_name) == expected, type_name
+
+
+def test_failure_update_weights_cover_every_taxonomy() -> None:
+    assert set(FAILURE_UPDATE_WEIGHTS) == set(FailureTaxonomy)
 
 
 def test_stage_outcome_rejects_unknown_taxonomy() -> None:
