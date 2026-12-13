@@ -106,3 +106,26 @@ def test_cadence_annualization_changes_the_oos_sharpe_gate() -> None:
     )
 
     assert daily_sr < 0.8 < intraday_sr
+
+
+def test_stage08_rejects_non_finite_matrix() -> None:
+    matrix = np.tile(np.linspace(0.001, 0.002, 300)[:, None], (1, 3))
+    matrix[5, 0] = math.nan
+    outcome = Stage08ScientificValidation().evaluate(
+        matrix, best_variant_idx=1, historical_independent_trials=0
+    )
+    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
+    assert outcome.failure_taxonomy == "LOW_DEFLATED_SHARPE"
+
+
+@pytest.mark.parametrize("perturbed", [math.nan, math.inf])
+def test_stage08_rejects_non_finite_perturbed_sharpe(perturbed: float) -> None:
+    matrix = np.tile(np.linspace(0.001, 0.002, 300)[:, None], (1, 3))
+    outcome = Stage08ScientificValidation().evaluate(
+        matrix,
+        best_variant_idx=1,
+        historical_independent_trials=0,
+        perturbed_oos_sharpe=perturbed,
+    )
+    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
+    assert outcome.failure_taxonomy == "EXECUTION_FRAGILITY"

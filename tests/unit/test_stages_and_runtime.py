@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import json
 import math
 from types import SimpleNamespace
 
@@ -121,6 +122,180 @@ def test_stage03_per_contract_rejects_non_finite_inputs() -> None:
         )
     with pytest.raises(ValueError, match="must be finite"):
         evaluate_per_contract([spec], **{**scalars, "initial_capital_brl": math.nan})
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"maker_ratio": 1.2},
+        {"usd_brl_rate": 0.0},
+        {"initial_capital_brl": -1.0},
+        {"target_concurrent_positions": 0},
+        {"max_gross_leverage": 0.0},
+        {"adv_30d_usdt": 0.0},
+        {"min_notional_usdt": -1.0},
+        {"median_spread_bps": -0.1},
+        {"avg_holding_bars": 0.0},
+    ],
+)
+def test_stage03_execute_rejects_invalid_scalars(override: dict[str, object]) -> None:
+    inp = dataclasses.replace(_feasible_input(), **override)
+    with pytest.raises(ValueError):
+        Stage03EconomicFeasibility().execute(inp)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"maker_ratio": 2.0},
+        {"usd_brl_rate": -1.0},
+        {"initial_capital_brl": 0.0},
+        {"target_concurrent_positions": 0},
+        {"max_gross_leverage": 0.0},
+        {"avg_holding_bars": 0.0},
+    ],
+)
+def test_stage03_per_contract_rejects_invalid_scalars(override: dict[str, object]) -> None:
+    spec = ExchangeContractSpec(
+        symbol="BTCUSDT",
+        min_notional_usdt=5.0,
+        step_size=0.001,
+        tick_size=0.1,
+        mark_price_usdt=100.0,
+        median_spread_bps=1.0,
+        bar_volatility_pct=0.004,
+        adv_30d_usdt=250_000_000.0,
+    )
+    scalars: dict[str, object] = {
+        "initial_capital_brl": 50_000.0,
+        "usd_brl_rate": 5.5,
+        "max_gross_leverage": 2.0,
+        "target_concurrent_positions": 1,
+        "maker_ratio": 0.5,
+        "avg_holding_bars": 12.0,
+    }
+    with pytest.raises(ValueError):
+        evaluate_per_contract([spec], **{**scalars, **override})
+
+
+def test_stage03_execute_rejects_insufficient_capacity() -> None:
+    inp = dataclasses.replace(_feasible_input(), initial_capital_brl=10.0)
+    outcome = Stage03EconomicFeasibility().execute(inp)
+    assert outcome.next_state == CampaignState.REJECTED_FEASIBILITY
+    assert outcome.failure_taxonomy == "INSUFFICIENT_CAPACITY"
+
+
+def test_stage03_execute_rejects_cost_friction() -> None:
+    inp = dataclasses.replace(_feasible_input(), bar_volatility_pct=1e-7)
+    outcome = Stage03EconomicFeasibility().execute(inp)
+    assert outcome.next_state == CampaignState.REJECTED_FEASIBILITY
+    assert outcome.failure_taxonomy == "COST_FRICTION_EXCEEDED"
+
+
+def _brl_inputs(**overrides: object) -> BRLAccountingInputs:
+    base: dict[str, object] = {
+        "initial_capital_brl": 50_000.0,
+        "strategy_return_usdt": 0.25,
+        "usd_brl_entry_ask": 5.5,
+        "usd_brl_exit_bid": 5.5,
+        "tesouro_selic_net_brl_return": 0.1134,
+        "selic_effective_return": 0.11,
+        "sofr_return": 0.045,
+        "horizon_years": 1.0,
+        "max_drawdown_oos": 0.06,
+    }
+    base.update(overrides)
+    return BRLAccountingInputs(**base)  # type: ignore[arg-type]
+
+
+def test_stage09_non_finite_inputs_reject_with_clean_evidence() -> None:
+    outcome = Stage09EconomicQualification().evaluate(
+        _brl_inputs(strategy_return_usdt=math.nan)
+    )
+    assert outcome.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+    assert outcome.failure_taxonomy == "BELOW_SELIC_HURDLE"
+    assert outcome.evidence_payload == {"reason": "non_finite_inputs"}
+    assert "NaN" not in json.dumps(outcome.evidence_payload)
+
+
+def test_stage09_invalid_inputs_reject() -> None:
+    outcome = Stage09EconomicQualification().evaluate(_brl_inputs(initial_capital_brl=-100.0))
+    assert outcome.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+    assert outcome.evidence_payload == {"reason": "invalid_inputs"}
+
+
+def test_stage09_non_finite_computed_returns_reject() -> None:
+    outcome = Stage09EconomicQualification().evaluate(
+        _brl_inputs(
+            initial_capital_brl=1e308,
+            usd_brl_entry_ask=1.0,
+            usd_brl_exit_bid=1.0,
+            strategy_return_usdt=1e308,
+        )
+    )
+    assert outcome.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+    assert outcome.evidence_payload == {"reason": "non_finite_computed_returns"}
+
+
+def test_stage09_legacy_execute_rejects_non_finite() -> None:
+    outcome = Stage09EconomicQualification().execute(math.inf, 0.1, 0.11, 0.05)
+    assert outcome.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+    assert outcome.evidence_payload == {"reason": "non_finite_or_invalid_inputs"}
+
+
+def test_stage03_per_contract_rejects_when_friction_eats_the_move() -> None:
+    spec = ExchangeContractSpec(
+        symbol="BTCUSDT",
+        min_notional_usdt=5.0,
+        step_size=0.001,
+        tick_size=0.1,
+        mark_price_usdt=100.0,
+        median_spread_bps=1.0,
+        bar_volatility_pct=1e-7,
+        adv_30d_usdt=250_000_000.0,
+    )
+    outcome = evaluate_per_contract(
+        [spec],
+        initial_capital_brl=50_000.0,
+        usd_brl_rate=5.5,
+        max_gross_leverage=2.0,
+        target_concurrent_positions=1,
+        maker_ratio=0.5,
+        avg_holding_bars=12.0,
+    )
+    assert outcome.next_state == CampaignState.REJECTED_FEASIBILITY
+    assert outcome.failure_taxonomy == "COST_FRICTION_EXCEEDED"
+    assert outcome.evidence_payload["viable_after_friction_count"] == 0
+    assert outcome.evidence_payload["sample_diagnostics"]
+
+
+def test_stage09_drawdown_breach_rejects_despite_excess_return() -> None:
+    outcome = Stage09EconomicQualification().evaluate(_brl_inputs(max_drawdown_oos=0.5))
+    assert outcome.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+    assert outcome.failure_taxonomy == "DRAWDOWN_LIMIT_BREACHED"
+
+
+def test_stage09_below_hurdle_rejects() -> None:
+    outcome = Stage09EconomicQualification().evaluate(_brl_inputs(strategy_return_usdt=-0.5))
+    assert outcome.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+    assert outcome.failure_taxonomy == "BELOW_SELIC_HURDLE"
+    assert outcome.evidence_payload["reason"] == "BELOW_SELIC_HURDLE"
+
+
+def test_stage09_legacy_execute_gates_drawdown_and_hurdle() -> None:
+    gate = Stage09EconomicQualification()
+    assert gate.stage_name == "stage_09_economic_qualification"
+
+    drawdown = gate.execute(0.9, 0.9, 0.11, 0.5)
+    assert drawdown.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+    assert drawdown.failure_taxonomy == "DRAWDOWN_LIMIT_BREACHED"
+
+    below = gate.execute(-0.5, -0.4, 0.11, 0.05)
+    assert below.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+    assert below.failure_taxonomy == "BELOW_SELIC_HURDLE"
+
+    qualified = gate.execute(0.9, 0.8, 0.11, 0.05)
+    assert qualified.next_state == CampaignState.ECONOMICALLY_QUALIFIED
 
 
 def test_stage06_equal_weight_sizing() -> None:
