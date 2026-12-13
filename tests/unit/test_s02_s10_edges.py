@@ -250,6 +250,102 @@ def test_stage10_admits_signed_manifest() -> None:
     assert outcome.evidence_payload["artifact_id"] == "art_s02_s10"
 
 
+def test_holding_midpoint_forms() -> None:
+    from strategy_finder.stages.s02_hypothesis_factory import _holding_midpoint
+
+    assert _holding_midpoint({"holding_midpoint": 12}) == 12.0
+    assert (
+        _holding_midpoint({"expected_holding_bars_min": 4, "expected_holding_bars_max": 12})
+        == 8.0
+    )
+    assert _holding_midpoint({"holding_min": 2, "holding_max": 6}) == 4.0
+    assert _holding_midpoint({}) is None
+    assert _holding_midpoint({"expected_holding_bars_min": 4}) is None
+
+
+def test_structural_similarity_credits_matching_holding_horizon() -> None:
+    blueprint = _blueprint()
+    existing = {
+        "mechanism_family": "FUNDING_IMBALANCE",
+        "target_cadence": "5m",
+        "feature_signature": ["close"],
+        "expected_holding_bars_min": 18,
+        "expected_holding_bars_max": 30,
+    }
+    # family .35 + cadence .15 + horizon 1.0*.20 + Jaccard(1/2)*.30 = 0.85
+    assert EvoIScorer.structural_similarity(blueprint, existing) == pytest.approx(0.85)
+
+
+def test_evoi_score_rejects_invalid_priors() -> None:
+    scorer = EvoIScorer()
+    blueprint = _blueprint()
+    with pytest.raises(ValueError, match="alpha/beta"):
+        scorer.score(
+            blueprint,
+            alpha=0.0,
+            beta=1.0,
+            mean_expected_delta_r=0.1,
+            mean_compute_cost_sec=1.0,
+            existing_signatures=[],
+        )
+    with pytest.raises(ValueError, match="finite"):
+        scorer.score(
+            blueprint,
+            alpha=1.0,
+            beta=1.0,
+            mean_expected_delta_r=float("nan"),
+            mean_compute_cost_sec=1.0,
+            existing_signatures=[],
+        )
+    with pytest.raises(ValueError, match="finite"):
+        scorer.score(
+            blueprint,
+            alpha=1.0,
+            beta=1.0,
+            mean_expected_delta_r=0.1,
+            mean_compute_cost_sec=-1.0,
+            existing_signatures=[],
+        )
+
+
+def test_stage10_rejects_non_mapping_manifest() -> None:
+    import asyncio
+
+    class _ListBuilder:
+        async def build_manifest_yaml(self, ctx: CampaignContext) -> str:
+            return "- 1\n- 2\n"
+
+    stage = Stage10DecisionKnowledge(manifest_builder=_ListBuilder(), signer=_Signer())
+    with pytest.raises(ValueError, match="must be a mapping"):
+        asyncio.run(stage.execute(_ctx()))
+
+
+def test_stage10_rejects_manifest_without_golden_cases() -> None:
+    import asyncio
+
+    class _NoCasesBuilder(_Builder):
+        async def build_manifest_yaml(self, ctx: CampaignContext) -> str:
+            import yaml as _yaml
+
+            doc = _yaml.safe_load(await super().build_manifest_yaml(ctx))
+            doc["parity_verification"]["test_cases"] = []
+            return _yaml.safe_dump(doc)
+
+    stage = Stage10DecisionKnowledge(manifest_builder=_NoCasesBuilder(), signer=_Signer())
+    with pytest.raises(ValueError, match="at least one golden case"):
+        asyncio.run(stage.execute(_ctx()))
+
+
+def test_stage10_proofs_injection_rejects_malformed_shapes() -> None:
+    inject = Stage10DecisionKnowledge._inject_validation_proofs
+    with pytest.raises(ValueError, match="must be a mapping"):
+        inject("- 1\n- 2\n", {"dsr": 1.0})
+    with pytest.raises(ValueError, match="Manifest metadata must be a mapping"):
+        inject("metadata: [1, 2]\n", {"dsr": 1.0})
+    with pytest.raises(ValueError, match="validation_proofs must be a mapping"):
+        inject("metadata:\n  validation_proofs: 5\n", {"dsr": 1.0})
+
+
 def test_stage10_artifact_id_handles_malformed_yaml() -> None:
     ctx = SimpleNamespace(campaign_id=UUID(int=9))
 

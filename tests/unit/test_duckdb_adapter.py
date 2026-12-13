@@ -381,3 +381,19 @@ def test_panel_prunes_unrequested_symbols(tmp_path: Path) -> None:
 
     assert panel.height == 100
     assert panel["symbol"].unique().to_list() == ["BTCUSDT"]
+
+
+def test_load_panel_requires_at_least_one_symbol(tmp_path: Path) -> None:
+    store = DuckDBParquetLakehouse(tmp_path)
+    with pytest.raises(ValueError, match="at least one symbol"):
+        store.load_point_in_time_panel(
+            [], "5m", BASE, BASE + timedelta(minutes=99)
+        )
+
+
+def test_index_cte_aggregates_by_cadence_bar(tmp_path: Path) -> None:
+    store = DuckDBParquetLakehouse(tmp_path)
+    cte_5m = store._index_cte("5m", 300_000_000)
+    assert "idx AS" in cte_5m and "index_price" in cte_5m
+    cte_1m = store._index_cte("1m", 60_000_000)
+    assert "index_1m" in cte_1m

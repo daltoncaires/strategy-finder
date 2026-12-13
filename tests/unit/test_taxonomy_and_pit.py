@@ -113,6 +113,17 @@ def test_merkle_root_is_order_independent(tmp_path: Path) -> None:
     assert compute_merkle_root([a, b]) != compute_merkle_root([a])
 
 
+def test_merkle_root_handles_odd_file_count(tmp_path: Path) -> None:
+    files = []
+    for index in range(3):
+        path = tmp_path / f"f{index}.parquet"
+        path.write_bytes(f"data-{index}".encode())
+        files.append(path)
+    root = compute_merkle_root(files)
+    assert len(root) == 64
+    assert compute_merkle_root(list(reversed(files))) == root
+
+
 def test_stage05_seals_and_verifies_merkle_root(tmp_path: Path) -> None:
     files = [tmp_path / "klines.parquet", tmp_path / "funding.parquet"]
     for index, path in enumerate(files):

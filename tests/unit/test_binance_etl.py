@@ -330,6 +330,45 @@ async def test_ingest_exchange_info_writes_snapshot(tmp_path: Path) -> None:
     assert frame["onboard_date_us"].to_list() == [1_600_000_000_000_000]
 
 
+async def test_ingest_exchange_info_persists_contract_filters(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "symbols": [
+                    {
+                        "symbol": "BTCUSDT",
+                        "onboardDate": 1_600_000_000_000,
+                        "status": "TRADING",
+                        "contractType": "PERPETUAL",
+                        "quoteAsset": "USDT",
+                        "filters": [
+                            {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                            {"filterType": "LOT_SIZE", "stepSize": "0.001"},
+                            {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                        ],
+                    }
+                ]
+            },
+        )
+
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=httpx.MockTransport(handler))
+    await etl.ingest_exchange_info(as_of=date(2026, 12, 8))
+
+    target = (
+        tmp_path
+        / "curated_pit"
+        / "exchange=binance_usdm"
+        / "dataset=exchange_info"
+        / "snapshot_date=2026-12-08"
+        / "exchange_info.parquet"
+    )
+    frame = pl.read_parquet(target)
+    assert frame["min_notional_usdt"].to_list() == [5.0]
+    assert frame["step_size"].to_list() == [0.001]
+    assert frame["tick_size"].to_list() == [0.1]
+
+
 async def test_ingest_exchange_info_without_symbols_raises(tmp_path: Path) -> None:
     etl = BinanceUsdmVisionETL(
         tmp_path,

@@ -87,3 +87,54 @@ def test_parquet_l2_source_reads_hive_partition(tmp_path: Path) -> None:
     loaded = source.load_levels("BTCUSDT", 2026, 12)
     assert loaded is not None and loaded.height == 6
     assert source.load_levels("BTCUSDT", 2026, 11) is None
+
+
+def test_compute_depth_returns_zero_without_valid_levels() -> None:
+    assert compute_depth_10bps([], []) == 0.0
+    assert compute_depth_10bps([(0.0, 1.0)], [(100.0, 0.0)]) == 0.0
+
+
+def test_aggregate_depth_rejects_missing_columns_and_handles_empty() -> None:
+    with pytest.raises(ValueError, match="missing columns"):
+        aggregate_depth_10bps(pl.DataFrame({"timestamp_us": [1]}))
+    empty = pl.DataFrame(
+        schema={
+            "timestamp_us": pl.Int64,
+            "symbol": pl.Utf8,
+            "side": pl.Utf8,
+            "price": pl.Float64,
+            "qty": pl.Float64,
+        }
+    )
+    assert aggregate_depth_10bps(empty).height == 0
+
+
+def test_enrich_book_ticker_requires_columns() -> None:
+    with pytest.raises(ValueError, match="missing columns"):
+        enrich_book_ticker_depth(pl.DataFrame({"x": [1]}), None)
+
+
+def test_enrich_falls_back_to_l1_when_computed_depth_is_empty() -> None:
+    book = pl.DataFrame(
+        {"timestamp_us": [1_000], "symbol": ["BTCUSDT"], "depth_10bps_usdt": [50.0]}
+    )
+    # Levels keyed by a null timestamp aggregate to no usable depth rows.
+    levels = pl.DataFrame(
+        {
+            "timestamp_us": [None],
+            "symbol": ["BTCUSDT"],
+            "side": ["BID"],
+            "price": [100.0],
+            "qty": [1.0],
+        },
+        schema={
+            "timestamp_us": pl.Int64,
+            "symbol": pl.Utf8,
+            "side": pl.Utf8,
+            "price": pl.Float64,
+            "qty": pl.Float64,
+        },
+    )
+    enriched = enrich_book_ticker_depth(book, levels)
+    assert enriched["depth_source"].to_list() == ["L1_PROXY"]
+    assert enriched["depth_10bps_usdt"].to_list() == [50.0]

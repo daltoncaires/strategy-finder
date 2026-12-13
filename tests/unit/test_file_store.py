@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import polars as pl
 import pytest
@@ -13,6 +14,7 @@ from strategy_finder.orchestration.file_store import (
     CachePanelLoader,
     FileManifestStore,
     StaticManifestBuilder,
+    _validate_campaign_id,
     utc_from_iso,
 )
 
@@ -33,6 +35,15 @@ async def test_manifest_store_reads_yaml_and_window(tmp_path: Path) -> None:
     text, got_start, got_end = await store.load_campaign_manifest_yaml("cid")
     assert "artifact_id: art_1" in text
     assert got_start == start and got_end == end
+
+
+def test_validate_campaign_id_rejects_traversal_and_roundtrips_uuid() -> None:
+    campaign_id = uuid4()
+    assert _validate_campaign_id(str(campaign_id)) == str(campaign_id)
+    with pytest.raises(ValueError, match="Invalid campaign_id"):
+        _validate_campaign_id("../escape")
+    with pytest.raises(ValueError, match="Invalid campaign_id"):
+        _validate_campaign_id("not-a-uuid")
 
 
 async def test_manifest_store_persists_compiled_panel(tmp_path: Path) -> None:

@@ -132,6 +132,14 @@ def test_intelligence_config_carries_universe_profile() -> None:
         ).to_brief()
 
 
+def test_campaign_config_alert_thresholds_map_to_metrics() -> None:
+    config = load_campaign_config(EXAMPLE_CONFIG)
+    thresholds = config.alert_thresholds()
+    assert thresholds.stage_max_seconds == config.alert_stage_max_seconds
+    assert thresholds.max_failure_rate == config.alert_max_failure_rate
+    assert thresholds.max_budget_exhaustions == config.alert_max_budget_exhaustions
+
+
 def test_configure_logging_renders_json(capsys: pytest.CaptureFixture[str]) -> None:
     import structlog
 

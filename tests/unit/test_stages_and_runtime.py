@@ -5,11 +5,12 @@ import dataclasses
 import json
 import math
 from types import SimpleNamespace
+from uuid import uuid4
 
 import numpy as np
 import pytest
 
-from strategy_finder.domain.state_machine import CampaignState
+from strategy_finder.domain.state_machine import CampaignContext, CampaignState
 from strategy_finder.etl.brl_macro_etl import compute_tesouro_selic_net_return
 from strategy_finder.stages.s02_hypothesis_factory import Stage02HypothesisFactory
 from strategy_finder.stages.s03_feasibility import (
@@ -296,6 +297,30 @@ def test_stage09_legacy_execute_gates_drawdown_and_hurdle() -> None:
 
     qualified = gate.execute(0.9, 0.8, 0.11, 0.05)
     assert qualified.next_state == CampaignState.ECONOMICALLY_QUALIFIED
+
+
+def test_stage07_requires_microstructure_config() -> None:
+    with pytest.raises(ValueError, match="MicrostructureConfig is required"):
+        Stage07UniversalResearchEngine()
+    with pytest.raises(ValueError, match="usd_brl_initial_rate must be > 0"):
+        Stage07UniversalResearchEngine(MicrostructureConfig(usd_brl_initial_rate=0.0))
+
+
+def test_stage07_execute_requires_pit_loader() -> None:
+    import asyncio
+
+    engine = Stage07UniversalResearchEngine(MicrostructureConfig(usd_brl_initial_rate=5.5))
+    ctx = CampaignContext(
+        campaign_id=uuid4(),
+        hypothesis_id=uuid4(),
+        current_state=CampaignState.COMPILED_DAG,
+        last_evidence_hash="0" * 64,
+        initial_capital_brl=50_000.0,
+        allocated_compute_budget_sec=3600.0,
+        consumed_compute_sec=0.0,
+    )
+    with pytest.raises(RuntimeError, match="PiT market data loader"):
+        asyncio.run(engine.execute(ctx))
 
 
 def test_stage06_equal_weight_sizing() -> None:
