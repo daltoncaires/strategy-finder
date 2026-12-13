@@ -603,6 +603,71 @@ def test_calibrate_forwards_usd_brl_and_skips_registration(
     assert captured["micro"].usd_brl_initial_rate == pytest.approx(5.42)
 
 
+def test_calibrate_register_persists_certification(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import polars as pl
+
+    import strategy_finder.calibration.spike_and_recovery as calib_mod
+    import strategy_finder.stages.s06_declarative_compiler as s06_mod
+
+    registered: dict[str, object] = {}
+
+    class _FakeSuite:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def run_full_calibration(
+            self, panel: object, specs: object, trials_per_regime: int
+        ) -> SimpleNamespace:
+            return SimpleNamespace(
+                calibration_hash="b" * 64,
+                overall_passed=True,
+                regimes=[SimpleNamespace(regime="trend", passed=True)],
+            )
+
+    class _FakeCalibRepo:
+        async def register_calibration(
+            self, calibration_hash: object, passed: object, evidence: object
+        ) -> None:
+            registered.update(hash=calibration_hash, passed=passed, evidence=evidence)
+
+    monkeypatch.setattr(calib_mod, "SpikeAndRecoveryCalibrationSuite", _FakeSuite)
+    monkeypatch.setattr(
+        s06_mod.CompiledManifestSpec,
+        "from_manifest",
+        classmethod(lambda cls, value: SimpleNamespace(base_cadence="5m")),
+    )
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (_FakeCalibRepo(), _DisposingEngine()))
+
+    panel = tmp_path / "panel.parquet"
+    pl.DataFrame({"symbol": ["BTCUSDT"], "close": [100.0]}).write_parquet(panel)
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("schema_version: strategy_manifest.v1\n", encoding="utf-8")
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "calibrate",
+            "--panel",
+            str(panel),
+            "--manifest",
+            str(manifest),
+            "--work-dir",
+            str(tmp_path / "calib"),
+            "--trials",
+            "3",
+            "--register",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert registered["hash"] == "b" * 64
+    assert registered["passed"] is True
+    assert registered["evidence"] == {"regimes": [{"regime": "trend", "passed": True}]}
+    assert json.loads(result.stdout)["calibration_hash"] == "b" * 64
+
+
 def test_build_deps_uses_ptax_rate_for_simulation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
