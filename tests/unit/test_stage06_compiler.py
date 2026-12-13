@@ -644,3 +644,82 @@ def test_from_manifest_maps_the_full_strategy_manifest_v1() -> None:
 def test_from_manifest_accepts_the_flattened_spec() -> None:
     compiled = _spec()
     assert CompiledManifestSpec.from_manifest(compiled.model_dump()) == compiled
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"bogus": 1},
+        {"lag": 1.5},
+        {"window": 1},
+        {"min_periods": 0},
+        {"window": 5, "min_periods": 9},
+        {"annualize_factor": 0},
+        {"annualize_factor": -3.0},
+    ],
+)
+def test_dag_node_params_are_validated(params: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        DagNodeSpec(id="bad", op="LOG_RETURN", inputs=["close"], params=params)  # type: ignore[arg-type]
+
+
+def test_dag_node_arity_is_validated() -> None:
+    with pytest.raises(ValidationError, match="BOOK_SPREAD_BPS requires exactly 2"):
+        DagNodeSpec(id="spread", op="BOOK_SPREAD_BPS", inputs=["best_bid"])
+    with pytest.raises(ValidationError, match="requires exactly 1"):
+        DagNodeSpec(id="ret", op="LOG_RETURN", inputs=["close", "open"], params={"lag": 1})
+
+
+def test_topological_order_rejects_duplicate_ids() -> None:
+    node = DagNodeSpec(id="a", op="LOG_RETURN", inputs=["close"], params={"lag": 1})
+    with pytest.raises(ValueError, match="Duplicate DAG node ids"):
+        Stage06DeclarativeCompiler.topological_order([node, node])
+
+
+def test_inverse_vol_target_requires_cadence_annualized_vol_node() -> None:
+    document = _spec().model_dump()
+    for node in document["feature_dag"]["nodes"]:
+        if node["id"] == "vol_24":
+            node["params"]["annualize_factor"] = 252
+    with pytest.raises(ValidationError, match="annualised"):
+        CompiledManifestSpec.model_validate(document)
+
+
+def test_orphan_dag_nodes_are_rejected() -> None:
+    document = _spec().model_dump()
+    document["feature_dag"]["nodes"].append(
+        {
+            "id": "orphan_1",
+            "op": "LOG_RETURN",
+            "inputs": ["close"],
+            "params": {"lag": 1},
+            "dtype": "float32",
+        }
+    )
+    with pytest.raises(ValidationError, match="not consumed"):
+        CompiledManifestSpec.model_validate(document)
+
+
+def test_from_manifest_flattened_maker_offset_maps_to_execution_policy() -> None:
+    document = _spec().model_dump()
+    document.pop("execution_policy")
+    document["maker_offset_bps"] = 2.5
+    spec = CompiledManifestSpec.from_manifest(document)
+    assert spec.execution_policy.maker_offset_bps == 2.5
+
+
+def test_rolling_node_without_window_param_fails_compile() -> None:
+    spec = _spec_with_nodes(
+        [
+            {"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"], "params": {"lag": 1}},
+            {
+                "id": "vol_24",
+                "op": "ROLLING_STD",
+                "inputs": ["ret_1b"],
+                "params": {"min_periods": 2},
+            },
+        ],
+        entry_long_expr="vol_24 > 0.0",
+    )
+    with pytest.raises(ValueError, match="missing param 'window'"):
+        Stage06DeclarativeCompiler().compile_lazyframe(_panel(), spec).collect()
