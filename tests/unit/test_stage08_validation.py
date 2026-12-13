@@ -216,6 +216,45 @@ def test_stage08_bootstrap_null_not_rejected() -> None:
     assert outcome.failure_taxonomy == "BOOTSTRAP_NULL_NOT_REJECTED"
 
 
+def test_cpcv_slope_positive_when_is_winner_generalizes() -> None:
+    rng = np.random.default_rng(11)
+    strong = rng.normal(0.004, 0.01, size=(800, 1))
+    weak = rng.normal(0.0, 0.01, size=(800, 1))
+    _pbo, _median, slope = compute_cpcv_pbo(np.hstack([strong, weak]))
+    assert slope > 0.0
+
+
+def test_cpcv_slope_zero_for_identical_variants() -> None:
+    rng = np.random.default_rng(11)
+    strong = rng.normal(0.004, 0.01, size=(800, 1))
+    _pbo, _median, slope = compute_cpcv_pbo(np.hstack([strong, strong]))
+    assert slope == 0.0
+
+
+def test_cpcv_slope_zero_for_single_variant() -> None:
+    rng = np.random.default_rng(11)
+    strong = rng.normal(0.004, 0.01, size=(800, 1))
+    _pbo, _median, slope = compute_cpcv_pbo(strong)
+    assert slope == 0.0
+
+
+def test_stage08_rejects_identical_variants_on_slope() -> None:
+    # Identical columns: DSR/PBO/bootstrap all pass, but beta_OOS~IS is 0
+    # (no IS variance to generalize), so Gate 8.2 fails closed.
+    rng = np.random.default_rng(42)
+    strong = rng.normal(0.004, 0.01, size=(400, 1))
+    matrix = np.hstack([strong, strong])
+    outcome = Stage08ScientificValidation().evaluate(
+        matrix,
+        best_variant_idx=0,
+        perturbed_oos_sharpe=1.0,
+        bootstrap_pvalue_override=0.001,
+    )
+    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
+    assert outcome.failure_taxonomy == "HIGH_OVERFITTING_PBO"
+    assert outcome.evidence_payload["is_oos_slope"] == 0.0
+
+
 def test_stage08_validates_strong_variant() -> None:
     outcome = Stage08ScientificValidation().evaluate(
         _strong_single(),

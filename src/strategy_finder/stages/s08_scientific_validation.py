@@ -132,7 +132,15 @@ def compute_cpcv_pbo(
     embargo_bars: int = 5,
     ann_factor: float = 252.0,
 ) -> tuple[float, float, float]:
-    """Compute Probability of Backtest Overfitting (PBO), median OOS Sharpe, and IS-OOS slope."""
+    """Compute Probability of Backtest Overfitting (PBO), median OOS Sharpe, and IS-OOS slope.
+
+    The slope (docs/13 Gate 8.2: ``beta_OOS~IS > 0``) is the cross-variant
+    regression of mean OOS Sharpe on mean IS Sharpe across CPCV combos: it
+    is positive exactly when the in-sample variant ranking generalizes
+    out-of-sample.  (A combo-wise winner regression was replaced because
+    CPCV complementarity makes it mechanically negative for episodic
+    signals even when selection generalizes perfectly.)
+    """
     t_len, n_variants = variant_returns.shape
     if t_len < n_splits * 4 or n_variants < 1:
         return 1.0, 0.0, 0.0
@@ -142,6 +150,9 @@ def compute_cpcv_pbo(
     logits: list[float] = []
     oos_sharpes: list[float] = []
     is_sharpes: list[float] = []
+    is_totals = np.zeros(n_variants, dtype=np.float64)
+    oos_totals = np.zeros(n_variants, dtype=np.float64)
+    combo_count = 0
 
     for test_idx_tuple in combos:
         test_set = set(test_idx_tuple)
@@ -177,6 +188,9 @@ def compute_cpcv_pbo(
         best_oos = float(oos_sr[best_v])
         is_sharpes.append(float(is_sr[best_v]))
         oos_sharpes.append(best_oos)
+        is_totals += is_sr
+        oos_totals += oos_sr
+        combo_count += 1
 
         if n_variants == 1:
             logits.append(-1.0 if best_oos > 0 else 1.0)
@@ -191,8 +205,11 @@ def compute_cpcv_pbo(
     pbo = float(np.mean(np.array(logits) >= 0.0))
     median_oos = float(np.median(oos_sharpes))
     slope = 0.0
-    if len(is_sharpes) >= 2 and np.std(is_sharpes) > 1e-12:
-        slope = float(np.polyfit(is_sharpes, oos_sharpes, 1)[0])
+    if n_variants >= 2 and combo_count > 0:
+        is_means = is_totals / combo_count
+        oos_means = oos_totals / combo_count
+        if np.std(is_means) > 1e-12:
+            slope = float(np.polyfit(is_means, oos_means, 1)[0])
     return pbo, median_oos, slope
 
 
