@@ -660,3 +660,160 @@ async def test_fetch_simulation_runs_and_list_runnable() -> None:
         assert campaign_id in runnable
     finally:
         await engine.dispose()
+
+
+async def test_commit_stage_rejects_duplicate_evidence_hash() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    try:
+        campaign_id = await _seed_campaign(engine, CampaignState.COMPILED_DAG)
+        ctx = await repo.load_campaign(campaign_id)
+        outcome = StageOutcome(
+            next_state=CampaignState.SIMULATION_COMPLETED,
+            evidence_payload={
+                "variants": [
+                    {"variant_index": 0, "sharpe_raw_is": 0.3, "liquidation_occurred": False}
+                ]
+            },
+        )
+        await repo.commit_stage(ctx.campaign_id, ctx.current_state, outcome, actor="t")
+        # Roll the campaign row back so the from_state matches again; the
+        # audit-log insert must then conflict on (campaign_id, evidence_hash)
+        # and the whole transition rolls back (docs/05 §2B atomicity).
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE research_campaigns SET current_state = '06_COMPILED_DAG' "
+                    "WHERE campaign_id = :cid"
+                ),
+                {"cid": campaign_id},
+            )
+        with pytest.raises(RuntimeError, match="Duplicate evidence_hash"):
+            await repo.commit_stage(ctx.campaign_id, ctx.current_state, outcome, actor="t")
+        reloaded = await repo.load_campaign(campaign_id)
+        assert reloaded.current_state == CampaignState.COMPILED_DAG
+    finally:
+        await engine.dispose()
+
+
+async def test_register_fetch_and_ratify_admitted_strategy() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    try:
+        campaign_id = await _seed_campaign(engine, CampaignState.ADMITTED_SHADOW)
+        artifact_id = f"art_{uuid4().hex[:16]}"
+        manifest_sha256 = f"{uuid4().hex}{uuid4().hex}"
+        await repo.register_admitted_strategy(
+            artifact_id=artifact_id,
+            campaign_id=campaign_id,
+            manifest_yaml="metadata:\n  artifact_id: x\n",
+            manifest_sha256=manifest_sha256,
+            ssh_signature_blob="compiler-blob",
+            deployment_stage="SHADOW_INCUBATION",
+            allocated_capital_brl=50_000.0,
+        )
+        row = await repo.fetch_admitted_strategy(artifact_id)
+        assert row is not None
+        assert row["manifest_sha256"] == manifest_sha256
+        assert row["compiler_signature_blob"] == "compiler-blob"
+        assert row["deployment_stage"] == "SHADOW_INCUBATION"
+        assert await repo.fetch_admitted_strategy(f"art_missing_{uuid4().hex[:8]}") is None
+
+        await repo.ratify_admitted_strategy(
+            artifact_id=artifact_id,
+            human_signature_blob="human-blob",
+            human_signer_identity="human@example.com",
+            allocated_capital_brl=50_000.0,
+        )
+        row = await repo.fetch_admitted_strategy(artifact_id)
+        assert row is not None
+        assert row["deployment_stage"] == "PRODUCTION"
+        assert row["human_signature_blob"] == "human-blob"
+        assert row["human_signer_identity"] == "human@example.com"
+        # Ratification must not overwrite the compiler envelope.
+        assert row["compiler_signature_blob"] == "compiler-blob"
+    finally:
+        await engine.dispose()
+
+
+async def test_report_artifact_halted_retires_once() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    try:
+        campaign_id = await _seed_campaign(engine, CampaignState.ADMITTED_SHADOW)
+        artifact_id = f"art_{uuid4().hex[:16]}"
+        await repo.register_admitted_strategy(
+            artifact_id=artifact_id,
+            campaign_id=campaign_id,
+            manifest_yaml="metadata:\n  artifact_id: x\n",
+            manifest_sha256=f"{uuid4().hex}{uuid4().hex}",
+            ssh_signature_blob="compiler-blob",
+            deployment_stage="SHADOW_INCUBATION",
+            allocated_capital_brl=50_000.0,
+        )
+        await repo.report_artifact_halted(
+            artifact_id=artifact_id,
+            reason_code="LIVE_SLIPPAGE_DRIFT",
+            diagnostics={"ewma": 4.2},
+        )
+        ctx = await repo.load_campaign(campaign_id)
+        assert ctx.current_state == CampaignState.RETIRED_DRIFT_HALTED
+        # Idempotent: a second halt report is a no-op, not an error.
+        await repo.report_artifact_halted(
+            artifact_id=artifact_id,
+            reason_code="LIVE_SLIPPAGE_DRIFT",
+            diagnostics={"ewma": 4.2},
+        )
+        ctx = await repo.load_campaign(campaign_id)
+        assert ctx.current_state == CampaignState.RETIRED_DRIFT_HALTED
+    finally:
+        await engine.dispose()
+
+
+async def test_create_campaign_validations_and_happy_path() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    try:
+        with pytest.raises(ValueError, match=">= 5000"):
+            await repo.create_campaign("ANY_CODE", initial_capital_brl=100.0)
+        with pytest.raises(ValueError, match="budget"):
+            await repo.create_campaign("ANY_CODE", allocated_compute_budget_sec=0.0)
+        with pytest.raises(KeyError, match="not found"):
+            await repo.create_campaign(f"MISSING_{uuid4().hex[:8].upper()}")
+
+        code = f"CREATE_{uuid4().hex[:12].upper()}"
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO hypotheses (code, mechanism_family, economic_rationale, "
+                    "falsification_criterion, target_cadence) VALUES "
+                    "(:code, 'FUNDING_IMBALANCE', :rationale, :falsification, '5m')"
+                ),
+                {
+                    "code": code,
+                    "rationale": "Funding imbalances force leveraged carry to converge. " * 2,
+                    "falsification": "Funding extremes must not predict net positive returns.",
+                },
+            )
+        campaign_id = await repo.create_campaign(code, initial_capital_brl=10_000.0)
+        ctx = await repo.load_campaign(campaign_id)
+        assert ctx.current_state == CampaignState.HYPOTHESIS_FORMULATED
+    finally:
+        await engine.dispose()
+
+
+async def test_register_pit_snapshot_upserts_by_merkle_root() -> None:
+    assert DB_URL is not None
+    await asyncio.to_thread(_upgrade_schema, DB_URL)
+    engine, repo = _new_repo()
+    try:
+        root = uuid4().hex
+        first = await repo.register_pit_snapshot(root, "c" * 64, False)
+        second = await repo.register_pit_snapshot(root, "d" * 64, True)
+        assert first == second
+    finally:
+        await engine.dispose()
