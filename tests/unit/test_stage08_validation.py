@@ -10,9 +10,13 @@ from strategy_finder.domain.state_machine import CampaignState
 from strategy_finder.stages.s08_scientific_validation import (
     EULER_MASCHERONI,
     Stage08ScientificValidation,
+    _annualized_sharpe,
     compute_cpcv_pbo,
     compute_deflated_sharpe_ratio,
     compute_effective_trials,
+    compute_stationary_block_bootstrap_pvalue,
+    derive_embargo_bars,
+    estimate_block_length,
     stage08_config_for,
 )
 
@@ -129,3 +133,95 @@ def test_stage08_rejects_non_finite_perturbed_sharpe(perturbed: float) -> None:
     )
     assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
     assert outcome.failure_taxonomy == "EXECUTION_FRAGILITY"
+
+
+def test_derive_embargo_bars_rejects_sub_one_holding() -> None:
+    with pytest.raises(ValueError, match="max_holding_bars"):
+        derive_embargo_bars(0)
+    assert derive_embargo_bars(7) == 14
+
+
+def test_annualized_sharpe_degenerate_series_are_zero() -> None:
+    assert _annualized_sharpe(np.array([0.01]), 252.0) == 0.0
+    assert _annualized_sharpe(np.full(50, 0.01), 252.0) == 0.0
+
+
+def test_effective_trials_of_zero_variance_is_one() -> None:
+    assert compute_effective_trials(np.zeros((10, 2))) == 1.0
+
+
+def test_dsr_of_short_series_is_zero() -> None:
+    short = np.array([0.01, 0.02])
+    assert (
+        compute_deflated_sharpe_ratio(short, k_eff=1.0, historical_independent_trials=0) == 0.0
+    )
+
+
+def test_cpcv_pbo_degenerate_inputs_return_one() -> None:
+    assert compute_cpcv_pbo(np.zeros((10, 2)), n_splits=10, n_test_splits=2) == (1.0, 0.0, 0.0)
+    rng = np.random.default_rng(3)
+    wide = rng.normal(0.001, 0.01, size=(400, 3))
+    # Every block is a test block in the only combo: the IS side is empty.
+    assert compute_cpcv_pbo(wide, n_splits=4, n_test_splits=4, embargo_bars=0) == (1.0, 0.0, 0.0)
+
+
+def test_estimate_block_length_floors_at_five() -> None:
+    assert estimate_block_length(np.array([0.01, 0.02])) == 5
+    assert estimate_block_length(np.full(50, 0.01)) == 5
+
+
+def test_bootstrap_short_series_returns_one() -> None:
+    short = np.array([0.01] * 15)
+    assert compute_stationary_block_bootstrap_pvalue(short, block_size=100) == 1.0
+
+
+def test_stage08_rejects_insufficient_variant_returns() -> None:
+    outcome = Stage08ScientificValidation().evaluate(np.zeros((5, 2)), best_variant_idx=0)
+    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
+    assert outcome.evidence_payload["reason"] == "insufficient_variant_returns"
+    assert outcome.evidence_payload["shape"] == [5, 2]
+
+
+def test_stage08_rejects_out_of_range_best_variant() -> None:
+    with pytest.raises(ValueError, match="out of range"):
+        Stage08ScientificValidation().evaluate(np.zeros((20, 2)), best_variant_idx=5)
+
+
+def _strong_single() -> np.ndarray:
+    rng = np.random.default_rng(42)
+    return rng.normal(0.004, 0.01, size=(400, 1))
+
+
+@pytest.mark.parametrize("override", [math.nan, math.inf, -0.1, 1.5])
+def test_stage08_rejects_invalid_bootstrap_override(override: float) -> None:
+    outcome = Stage08ScientificValidation().evaluate(
+        _strong_single(),
+        best_variant_idx=0,
+        perturbed_oos_sharpe=1.0,
+        bootstrap_pvalue_override=override,
+    )
+    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
+    assert outcome.failure_taxonomy == "BOOTSTRAP_NULL_NOT_REJECTED"
+    assert outcome.evidence_payload["reason"] == "non_finite_signal_bootstrap_pvalue"
+
+
+def test_stage08_bootstrap_null_not_rejected() -> None:
+    outcome = Stage08ScientificValidation().evaluate(
+        _strong_single(),
+        best_variant_idx=0,
+        perturbed_oos_sharpe=1.0,
+        bootstrap_pvalue_override=0.5,
+    )
+    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
+    assert outcome.failure_taxonomy == "BOOTSTRAP_NULL_NOT_REJECTED"
+
+
+def test_stage08_validates_strong_variant() -> None:
+    outcome = Stage08ScientificValidation().evaluate(
+        _strong_single(),
+        best_variant_idx=0,
+        perturbed_oos_sharpe=1.0,
+        bootstrap_pvalue_override=0.001,
+    )
+    assert outcome.next_state == CampaignState.STATISTICALLY_VALIDATED
+    assert outcome.failure_taxonomy == "NONE"
