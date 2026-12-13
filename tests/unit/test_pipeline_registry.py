@@ -585,3 +585,63 @@ def test_stage09_resume_wraps_raw_matrix_from_provider() -> None:
     assert deps.stage08_last_bundle is not None
     assert deps.stage08_last_bundle.campaign_id == str(_CTX.campaign_id)
     assert deps.stage08_last_bundle.best_variant_idx == 1
+
+
+def test_stage08_perturbed_sharpe_replayed_from_engine() -> None:
+    captured: dict[str, object] = {}
+    calls: list[tuple[object, float]] = []
+
+    class _CapturingValidator:
+        config = SimpleNamespace(annualization_factor=252.0, bootstrap_iterations=100)
+
+        def evaluate(self, matrix: object, **kwargs: object) -> StageOutcome:
+            captured.update(kwargs)
+            return StageOutcome(next_state=CampaignState.STATISTICALLY_VALIDATED)
+
+    def _replay(_ctx: object, variant_index: object, ann: float) -> float:
+        calls.append((variant_index, ann))
+        return 0.77
+
+    engine = SimpleNamespace(
+        stage_name="engine",
+        _variants=[10, 11],
+        perturbed_winner_sharpe=_replay,
+    )
+    deps = _deps(
+        stage08_validator=_CapturingValidator(),
+        stage08_variant_returns=np.zeros((20, 2)),
+        stage08_best_variant_idx=1,
+        engine=engine,
+    )
+
+    registry = build_stage_registry(deps)
+    registry[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
+
+    assert calls == [(11, 252.0)]
+    assert captured["perturbed_oos_sharpe"] == 0.77
+
+
+def test_stage08_embargo_override_rebuilds_validator(monkeypatch: pytest.MonkeyPatch) -> None:
+    import strategy_finder.orchestration.pipeline as pipeline_mod
+
+    captured: dict[str, object] = {}
+
+    class _FakeValidator:
+        def __init__(self, config: object) -> None:
+            captured["config"] = config
+
+        def evaluate(self, matrix: object, **kwargs: object) -> StageOutcome:
+            return StageOutcome(next_state=CampaignState.STATISTICALLY_VALIDATED)
+
+    monkeypatch.setattr(pipeline_mod, "Stage08ScientificValidation", _FakeValidator)
+    deps = _deps(
+        stage08_variant_returns=np.zeros((20, 2)),
+        stage08_embargo_bars=7,
+    )
+
+    registry = build_stage_registry(deps)
+    registry[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
+
+    config = captured["config"]
+    assert config.embargo_bars == 7
+    assert config.annualization_factor == deps.stage08_validator.config.annualization_factor
