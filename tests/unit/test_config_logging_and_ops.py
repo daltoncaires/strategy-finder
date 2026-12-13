@@ -439,6 +439,50 @@ def test_run_queue_drains_runnable_campaigns(
     assert len(json.loads(result.stdout)["campaigns"]) == 2
 
 
+class _NeverEmptyRepo:
+    def __init__(self, campaign_id: UUID) -> None:
+        self._campaign_id = campaign_id
+        self.polls = 0
+
+    async def list_runnable_campaigns(self, limit: int = 10) -> list[UUID]:
+        self.polls += 1
+        return [self._campaign_id]
+
+
+def test_run_queue_respects_iteration_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.orchestration.pipeline as pipeline_mod
+    import strategy_finder.orchestration.runner as runner_mod
+
+    repo = _NeverEmptyRepo(uuid4())
+    _QueueRunner.seen = []
+    monkeypatch.setattr(cli, "load_campaign_config", lambda path: object())
+    monkeypatch.setattr(cli, "_build_deps", lambda cfg, repo=None: object())
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (repo, _DisposingEngine()))
+    monkeypatch.setattr(pipeline_mod, "build_stage_registry", lambda deps: {})
+    monkeypatch.setattr(runner_mod, "ScientificPipelineRunner", _QueueRunner)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "run-queue",
+            "--config",
+            str(tmp_path / "c.yaml"),
+            "--iterations",
+            "2",
+            "--sleep-seconds",
+            "0",
+        ],
+    )
+
+    assert result.exit_code == 0
+    # Two executed batches, then the cap breaks the loop on the third poll
+    # even though the queue never empties.
+    assert repo.polls == 3
+    assert len(json.loads(result.stdout)["campaigns"]) == 2
+
+
 def test_create_campaign_prints_uuid(monkeypatch: pytest.MonkeyPatch) -> None:
     campaign_id = uuid4()
 
@@ -478,6 +522,29 @@ def test_discover_hypotheses_prints_evidence(
     result = runner.invoke(cli.app, ["discover-hypotheses", "--config", str(tmp_path / "c.yaml")])
     assert result.exit_code == 0
     assert json.loads(result.stdout)["hypotheses_persisted"] == 2
+
+
+def test_discover_hypotheses_awaits_async_stage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import strategy_finder.orchestration.pipeline as pipeline_mod
+
+    class _AsyncStage:
+        async def execute(self, ctx: object) -> SimpleNamespace:
+            return SimpleNamespace(evidence_payload={"hypotheses_persisted": 3})
+
+    monkeypatch.setattr(cli, "load_campaign_config", lambda path: object())
+    monkeypatch.setattr(cli, "_build_deps", lambda cfg, repo=None: object())
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (object(), _DisposingEngine()))
+    monkeypatch.setattr(
+        pipeline_mod,
+        "build_stage_registry",
+        lambda deps: {CampaignState.INTELLIGENCE_DRAFT: _AsyncStage()},
+    )
+
+    result = runner.invoke(cli.app, ["discover-hypotheses", "--config", str(tmp_path / "c.yaml")])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["hypotheses_persisted"] == 3
 
 
 def test_calibrate_forwards_usd_brl_and_skips_registration(
