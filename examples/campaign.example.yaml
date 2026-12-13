@@ -87,6 +87,7 @@ intelligence:
   expected_holding_bars: [12, 36]
   required_features: ["close", "last_funding_rate", "mark_price"]
   planned_variant_count_m: 4
+  universe_profile: SWING_SYSTEMATIC
 discovery_limit: 3
 
 # Stage 08 — multiple-testing corrections.

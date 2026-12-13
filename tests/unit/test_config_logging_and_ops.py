@@ -110,6 +110,28 @@ def test_intelligence_config_builds_brief() -> None:
     assert brief.planned_variant_count_m == 2
 
 
+def test_intelligence_config_carries_universe_profile() -> None:
+    brief = IntelligenceConfig(
+        mechanism_family="FUNDING_IMBALANCE",
+        market_friction="Perpetual funding payments reprice crowded leverage every 8h.",
+        literature_ref="docs/00",
+        universe_profile="SWING_SYSTEMATIC",
+    ).to_brief()
+    assert brief.universe_profile == "SWING_SYSTEMATIC"
+
+    config = load_campaign_config(EXAMPLE_CONFIG)
+    assert config.intelligence is not None
+    assert config.intelligence.universe_profile == "SWING_SYSTEMATIC"
+
+    with pytest.raises(ValueError, match="universe_profile"):
+        IntelligenceConfig(
+            mechanism_family="FUNDING_IMBALANCE",
+            market_friction="Perpetual funding payments reprice crowded leverage every 8h.",
+            literature_ref="docs/00",
+            universe_profile="NOT_A_PROFILE",
+        ).to_brief()
+
+
 def test_configure_logging_renders_json(capsys: pytest.CaptureFixture[str]) -> None:
     import structlog
 

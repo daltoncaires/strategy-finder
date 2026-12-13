@@ -74,6 +74,7 @@ class IntelligenceConfig(BaseModel):
     expected_holding_bars: tuple[int, int] = (12, 36)
     required_features: list[str] = Field(default_factory=lambda: ["close"])
     planned_variant_count_m: int = 1
+    universe_profile: str | None = None
 
     def to_brief(self) -> IntelligenceBrief:
         return IntelligenceBrief(
@@ -85,6 +86,7 @@ class IntelligenceConfig(BaseModel):
             expected_holding_bars=self.expected_holding_bars,
             required_features=tuple(self.required_features),
             planned_variant_count_m=self.planned_variant_count_m,
+            universe_profile=self.universe_profile,
         )
 
 
