@@ -97,6 +97,7 @@ class DuckDBParquetLakehouse:
             listings_join = "LEFT JOIN listings x ON a.symbol = x.symbol"
             listing_age_expr = "($as_of_us - COALESCE(x.onboard_us, l.first_seen_us))"
 
+        # Internal constant SQL fragments only; every user value is a bound parameter.
         query = f"""
         WITH listing_bounds AS (
             SELECT symbol, MIN(timestamp_us) AS first_seen_us
@@ -134,7 +135,7 @@ class DuckDBParquetLakehouse:
           AND b.med_depth_10bps >= $min_depth
         ORDER BY a.adv_30d_usdt DESC, a.symbol ASC
         LIMIT $max_assets
-        """
+        """  # nosec B608
         params: dict[str, object] = {
             "klines": self._glob("klines_1m"),
             "books": self._glob("book_ticker"),
@@ -287,6 +288,7 @@ class DuckDBParquetLakehouse:
                 "COALESCE(lq.liquidation_sell_usdt, 0.0) AS liquidation_sell_usdt"
             )
 
+        # Internal constant SQL fragments only; every user value is a bound parameter.
         query = f"""
         WITH symbols_filter AS (SELECT UNNEST($symbols) AS symbol),
         {klines_cte},
@@ -365,7 +367,7 @@ class DuckDBParquetLakehouse:
         {liq_join}
         WHERE k.kline_avail_us <= k.decision_time_us
         ORDER BY k.timestamp_us ASC, k.symbol ASC
-        """
+        """  # nosec B608
         params: dict[str, object] = {
             "symbols": symbols,
             "books": self._glob("book_ticker"),

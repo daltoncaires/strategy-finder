@@ -40,4 +40,5 @@ coverage-full: db-up
 verify:
 	$(PYTHON) -m ruff check src tests
 	$(PYTHON) -m mypy src/strategy_finder
+	$(PYTHON) -m bandit -r src/strategy_finder -q
 	$(PYTHON) -m pytest -q

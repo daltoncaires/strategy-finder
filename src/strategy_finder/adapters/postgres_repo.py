@@ -872,6 +872,7 @@ class PostgresGovernanceRepository:
                 .mappings()
                 .first()
             )
+            # Boolean-selected constant column fragment; all values are bound parameters.
             admitted = (
                 (
                     await session.execute(
@@ -879,7 +880,7 @@ class PostgresGovernanceRepository:
                             "SELECT artifact_id, manifest_sha256, deployment_stage, "
                             "allocated_capital_brl, compiler_signer_identity, "
                             "human_signer_identity, "
-                            f"{'manifest_yaml, ' if include_manifest else ''}"
+                            f"{'manifest_yaml, ' if include_manifest else ''}"  # nosec B608
                             "compiler_signature_blob IS NOT NULL AS has_compiler_signature, "
                             "human_signature_blob IS NOT NULL AS has_human_signature, "
                             "promoted_to_prod_at, retired_at "
