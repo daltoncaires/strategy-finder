@@ -159,12 +159,14 @@ def test_golden_vector_divergence_is_detected() -> None:
 # Compiler internals: node operators, ordering, sizing and execute()
 # ---------------------------------------------------------------------------
 
+
 def _spec_with_nodes(
     nodes: list[dict],
     *,
     sizing: dict | None = None,
     parity: dict | None = None,
     warmup: int = 5,
+    entry_long_expr: str = "ret_1b > 0.0",
 ) -> CompiledManifestSpec:
     return CompiledManifestSpec.model_validate(
         {
@@ -173,7 +175,7 @@ def _spec_with_nodes(
             "universe_filter": UniverseFilterSpec(1e8, 2.0, 1e5, 180, 10).__dict__,
             "feature_dag": {"warmup_bars": warmup, "nodes": nodes},
             "signal_and_sizing": {
-                "entry_long_expr": "ret_1b > 0.0",
+                "entry_long_expr": entry_long_expr,
                 "entry_short_expr": "ret_1b < 0.0",
                 "exit_long_expr": "ret_1b <= 0.0",
                 "exit_short_expr": "ret_1b >= 0.0",
@@ -207,7 +209,23 @@ def test_every_node_operator_compiles() -> None:
                 "op": "BOOK_SPREAD_BPS",
                 "inputs": ["best_bid", "best_ask"],
             },
-        ]
+        ],
+        parity={
+            "test_cases": [
+                {
+                    "timestamp_utc": "2024-01-01T00:00:00Z",
+                    "symbol": "BTCUSDT",
+                    "expected_nodes": {
+                        "pct_2": 0.0,
+                        "z_fund": 0.0,
+                        "ema_5": 0.0,
+                        "spread": 0.0,
+                    },
+                    "expected_signal": "FLAT",
+                    "expected_target_weight": 0.0,
+                }
+            ]
+        },
     )
 
     compiled = Stage06DeclarativeCompiler().compile_lazyframe(_panel(), spec).collect()
@@ -247,9 +265,11 @@ def test_compile_rejects_cycle_missing_dependency_and_base_column_conflict() -> 
             _panel(),
             _spec_with_nodes(
                 [
+                    {"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"], "params": {"lag": 1}},
                     {"id": "a", "op": "EMA", "inputs": ["b"], "params": {"window": 5}},
                     {"id": "b", "op": "EMA", "inputs": ["a"], "params": {"window": 5}},
-                ]
+                ],
+                entry_long_expr="ret_1b > 0.0 OR a > 0.0",
             ),
         )
 
@@ -257,7 +277,8 @@ def test_compile_rejects_cycle_missing_dependency_and_base_column_conflict() -> 
         compiler.compile_lazyframe(
             _panel(),
             _spec_with_nodes(
-                [{"id": "a", "op": "EMA", "inputs": ["ghost"], "params": {"window": 5}}]
+                [{"id": "a", "op": "EMA", "inputs": ["ghost"], "params": {"window": 5}}],
+                entry_long_expr="a > 0.0",
             ),
         )
 
@@ -265,23 +286,22 @@ def test_compile_rejects_cycle_missing_dependency_and_base_column_conflict() -> 
         compiler.compile_lazyframe(
             _panel(),
             _spec_with_nodes(
-                [{"id": "close", "op": "EMA", "inputs": ["close"], "params": {"window": 5}}]
+                [{"id": "close", "op": "EMA", "inputs": ["close"], "params": {"window": 5}}],
+                entry_long_expr="close > 0.0",
             ),
         )
 
 
 def test_inverse_volatility_sizing_requires_declared_vol_node() -> None:
-    spec = _spec_with_nodes(
-        [{"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"], "params": {"lag": 1}}],
-        sizing={
-            "method": "INVERSE_VOLATILITY_TARGET",
-            "target_annual_vol": 0.12,
-            "vol_input_node": "missing_vol",
-        },
-    )
-
-    with pytest.raises(ValueError, match="Missing volatility node"):
-        Stage06DeclarativeCompiler().compile_lazyframe(_panel(), spec)
+    with pytest.raises(ValidationError, match="vol_input_node"):
+        _spec_with_nodes(
+            [{"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"], "params": {"lag": 1}}],
+            sizing={
+                "method": "INVERSE_VOLATILITY_TARGET",
+                "target_annual_vol": 0.12,
+                "vol_input_node": "missing_vol",
+            },
+        )
 
 
 def test_position_state_machine_transitions() -> None:
@@ -305,23 +325,15 @@ def test_position_state_machine_enforces_max_holding() -> None:
     # after 3 bars of holding (age 1, 2, 3), leaving bars 3+ flat.
     entries = [1, 0, 0, 0, 0, 0]
     struct = pl.Series(
-        [
-            {"_raw_entry": e, "_exit_long": False, "_exit_short": False}
-            for e in entries
-        ]
+        [{"_raw_entry": e, "_exit_long": False, "_exit_short": False} for e in entries]
     )
-    states = Stage06DeclarativeCompiler._resolve_position_state(
-        struct, max_hold_long=3
-    )
+    states = Stage06DeclarativeCompiler._resolve_position_state(struct, max_hold_long=3)
     assert states.to_list() == [1, 1, 1, 0, 0, 0]
 
     # Re-entering after the time stop restarts the clock.
     entries_reentry = [1, 0, 0, 1, 0]
     struct_reentry = pl.Series(
-        [
-            {"_raw_entry": e, "_exit_long": False, "_exit_short": False}
-            for e in entries_reentry
-        ]
+        [{"_raw_entry": e, "_exit_long": False, "_exit_short": False} for e in entries_reentry]
     )
     states_reentry = Stage06DeclarativeCompiler._resolve_position_state(
         struct_reentry, max_hold_long=2
@@ -332,9 +344,7 @@ def test_position_state_machine_enforces_max_holding() -> None:
 def test_split_max_holding_clause_extracts_or_ed_cap() -> None:
     from strategy_finder.stages.s06_declarative_compiler import split_max_holding_clause
 
-    remaining, bound = split_max_holding_clause(
-        "funding_zscore >= -0.3 OR holding_bars >= 36"
-    )
+    remaining, bound = split_max_holding_clause("funding_zscore >= -0.3 OR holding_bars >= 36")
     assert remaining == "funding_zscore >= -0.3"
     assert bound == 36
 
@@ -427,9 +437,7 @@ class _FakeManifestStore:
         self.saved = 0
 
     async def load_campaign_manifest_yaml(self, campaign_id: str):
-        return self.raw_yaml, datetime(2023, 11, 14, tzinfo=UTC), datetime(
-            2023, 11, 15, tzinfo=UTC
-        )
+        return self.raw_yaml, datetime(2023, 11, 14, tzinfo=UTC), datetime(2023, 11, 15, tzinfo=UTC)
 
     async def save_compiled_panel_cache(self, campaign_id: str, lf):
         self.saved += 1
@@ -470,9 +478,9 @@ def test_execute_rejects_empty_universe() -> None:
 
     compiler = Stage06DeclarativeCompiler(
         lakehouse=_FakeLakehouse([]),
-        manifest_store=_FakeManifestStore(_yaml_for(_spec_with_nodes(
-            [{"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"]}]
-        ))),
+        manifest_store=_FakeManifestStore(
+            _yaml_for(_spec_with_nodes([{"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"]}]))
+        ),
     )
 
     outcome = asyncio.run(compiler.execute(_ctx()))
@@ -484,10 +492,28 @@ def test_execute_rejects_empty_universe() -> None:
 def test_execute_compiles_and_caches_the_panel() -> None:
     import asyncio
 
+    base_spec = _spec_with_nodes([{"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"]}])
+    compiled = Stage06DeclarativeCompiler().compile_lazyframe(_panel(), base_spec).collect()
+    last = compiled.row(compiled.height - 1, named=True)
+    side = int(last["position_side"])
+    parity = {
+        "test_cases": [
+            {
+                "timestamp_utc": datetime.fromtimestamp(
+                    last["timestamp_us"] / 1e6, tz=UTC
+                ).isoformat(),
+                "symbol": "BTCUSDT",
+                "expected_nodes": {"ret_1b": float(last["ret_1b"])},
+                "expected_signal": "LONG" if side > 0 else "SHORT" if side < 0 else "FLAT",
+                "expected_target_weight": float(last["target_weight"]),
+            }
+        ]
+    }
     store = _FakeManifestStore(
         _yaml_for(
             _spec_with_nodes(
-                [{"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"]}]
+                [{"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"]}],
+                parity=parity,
             )
         )
     )
@@ -600,9 +626,7 @@ def test_from_manifest_maps_the_full_strategy_manifest_v1() -> None:
 
     import yaml
 
-    document = yaml.safe_load(
-        Path("examples/production_manifest.example.yaml").read_text("utf-8")
-    )
+    document = yaml.safe_load(Path("examples/production_manifest.example.yaml").read_text("utf-8"))
     spec = CompiledManifestSpec.from_manifest(document)
 
     assert spec.base_cadence == "5m"

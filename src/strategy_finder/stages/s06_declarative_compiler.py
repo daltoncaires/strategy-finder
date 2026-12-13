@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol
 import numpy as np
 import polars as pl
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from strategy_finder.adapters.duckdb_parquet_store import UniverseFilterSpec
 from strategy_finder.domain.state_machine import (
@@ -22,6 +22,7 @@ from strategy_finder.domain.state_machine import (
     StageOutcome,
 )
 from strategy_finder.domain.taxonomy import FailureTaxonomy
+from strategy_finder.stages.s08_scientific_validation import BARS_PER_YEAR
 
 # ============================================================================
 # 1. Manifest schema (Pydantic v2)
@@ -48,11 +49,35 @@ class DagNodeSpec(BaseModel):
     @field_validator("params")
     @classmethod
     def _forbid_lookahead(cls, v: dict[str, int | float]) -> dict[str, int | float]:
+        allowed = {"lag", "window", "min_periods", "annualize_factor"}
+        unknown = set(v) - allowed
+        if unknown:
+            raise ValueError(f"Unknown DAG node params: {sorted(unknown)}")
+        for key in ("lag", "window", "min_periods"):
+            if key in v:
+                val = v[key]
+                if isinstance(val, bool) or float(val) != int(float(val)):
+                    raise ValueError(f"Param '{key}' must be an integer, got {val!r}.")
+                v[key] = int(float(val))
         if "lag" in v and v["lag"] < 1:
             raise ValueError("Look-ahead detected: 'lag' must be >= 1.")
         if "window" in v and v["window"] < 2:
             raise ValueError("'window' must be >= 2.")
+        if "min_periods" in v and v["min_periods"] < 1:
+            raise ValueError("'min_periods' must be >= 1.")
+        if "window" in v and "min_periods" in v and v["min_periods"] > v["window"]:
+            raise ValueError("'min_periods' must be <= 'window'.")
+        if "annualize_factor" in v and not (float(v["annualize_factor"]) > 0.0):
+            raise ValueError("'annualize_factor' must be > 0.")
         return v
+
+    @model_validator(mode="after")
+    def _check_arity(self) -> DagNodeSpec:
+        if self.op == "BOOK_SPREAD_BPS" and len(self.inputs) != 2:
+            raise ValueError("BOOK_SPREAD_BPS requires exactly 2 inputs [bid, ask].")
+        if self.op != "BOOK_SPREAD_BPS" and len(self.inputs) != 1:
+            raise ValueError(f"{self.op} requires exactly 1 input.")
+        return self
 
 
 class FeatureDagSpec(BaseModel):
@@ -60,6 +85,14 @@ class FeatureDagSpec(BaseModel):
 
     warmup_bars: int = Field(ge=1)
     nodes: list[DagNodeSpec] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _reject_duplicate_ids(self) -> FeatureDagSpec:
+        ids = [n.id for n in self.nodes]
+        if len(ids) != len(set(ids)):
+            dupes = sorted({i for i in ids if ids.count(i) > 1})
+            raise ValueError(f"Duplicate DAG node ids: {dupes}")
+        return self
 
 
 class SizingSpec(BaseModel):
@@ -100,6 +133,23 @@ class ParityVerificationSpec(BaseModel):
     test_cases: list[GoldenTestCase] = Field(default_factory=list)
 
 
+def _expr_names(expr_str: str) -> set[str]:
+    normalized = re.sub(r"\b(AND|OR|NOT)\b", lambda m: m.group(1).lower(), expr_str)
+    tree = ast.parse(normalized, mode="eval")
+    return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+
+
+class ExecutionPolicySpec(BaseModel):
+    """Execution constraints carried from StrategyManifest v1 §5 into Stage 07."""
+
+    maker_offset_bps: float = Field(default=0.5, ge=0.0)
+    maker_timeout_ms: int | None = Field(default=None, ge=0)
+    fallback_action: str | None = None
+    max_slippage_bps: float | None = Field(default=None, ge=0.0)
+    max_book_participation: float | None = Field(default=None, gt=0.0, le=1.0)
+    reduce_only_on_exit: bool = False
+
+
 class CompiledManifestSpec(BaseModel):
     """Validated subset of StrategyManifest v1 consumed by the compiler."""
 
@@ -110,7 +160,48 @@ class CompiledManifestSpec(BaseModel):
     feature_dag: FeatureDagSpec
     signal_and_sizing: SignalAndSizingSpec
     maker_offset_bps: float = Field(default=0.5, ge=0.0)
+    execution_policy: ExecutionPolicySpec = Field(default_factory=ExecutionPolicySpec)
     parity_verification: ParityVerificationSpec = Field(default_factory=ParityVerificationSpec)
+
+    @model_validator(mode="after")
+    def _check_vol_and_orphans(self) -> CompiledManifestSpec:
+        nodes = {n.id: n for n in self.feature_dag.nodes}
+        sizing = self.signal_and_sizing.sizing
+        if sizing.method == "INVERSE_VOLATILITY_TARGET":
+            vol = nodes.get(sizing.vol_input_node or "")
+            if vol is None:
+                raise ValueError(f"vol_input_node '{sizing.vol_input_node}' is not a DAG node.")
+            expected_ann = BARS_PER_YEAR[self.base_cadence]
+            ann = float(vol.params.get("annualize_factor", 0.0))
+            if vol.op != "ROLLING_STD" or abs(ann - expected_ann) > 0.01 * expected_ann:
+                raise ValueError(
+                    "vol_input_node must be a ROLLING_STD node annualised with the "
+                    f"cadence factor ({expected_ann:g} for {self.base_cadence}); "
+                    f"got op={vol.op} annualize_factor={ann:g}."
+                )
+        sig = self.signal_and_sizing
+        roots = (
+            _expr_names(sig.entry_long_expr)
+            | _expr_names(sig.entry_short_expr)
+            | _expr_names(sig.exit_long_expr)
+            | _expr_names(sig.exit_short_expr)
+        )
+        if sizing.vol_input_node:
+            roots.add(sizing.vol_input_node)
+        for tc in self.parity_verification.test_cases:
+            roots |= set(tc.expected_nodes)
+        reachable: set[str] = set()
+        stack = [r for r in roots if r in nodes]
+        while stack:
+            nid = stack.pop()
+            if nid in reachable:
+                continue
+            reachable.add(nid)
+            stack.extend(i for i in nodes[nid].inputs if i in nodes)
+        orphans = sorted(set(nodes) - reachable)
+        if orphans:
+            raise ValueError(f"DAG nodes not consumed by signal/sizing/parity: {orphans}")
+        return self
 
     @classmethod
     def from_manifest(cls, document: dict[str, Any]) -> CompiledManifestSpec:
@@ -121,6 +212,11 @@ class CompiledManifestSpec(BaseModel):
         view. Accepting both keeps a single source of truth: the signed manifest.
         """
         if "universe_filter" in document:
+            if "execution_policy" not in document and "maker_offset_bps" in document:
+                document = {
+                    **document,
+                    "execution_policy": {"maker_offset_bps": document["maker_offset_bps"]},
+                }
             return cls.model_validate(document)
 
         clock = document.get("universe_and_clock") or {}
@@ -143,6 +239,7 @@ class CompiledManifestSpec(BaseModel):
             "maker_offset_bps": (document.get("execution_policy") or {}).get(
                 "maker_offset_bps", 0.5
             ),
+            "execution_policy": document.get("execution_policy") or {},
             "parity_verification": document.get("parity_verification") or {},
         }
         return cls.model_validate(mapped)
@@ -229,8 +326,7 @@ def split_max_holding_clause(expr_str: str) -> tuple[str | None, int | None]:
 
     def _mentions(node: ast.AST) -> bool:
         return any(
-            isinstance(child, ast.Name) and child.id == "holding_bars"
-            for child in ast.walk(node)
+            isinstance(child, ast.Name) and child.id == "holding_bars" for child in ast.walk(node)
         )
 
     if not _mentions(tree):
@@ -265,9 +361,7 @@ def split_max_holding_clause(expr_str: str) -> tuple[str | None, int | None]:
             or isinstance(term.comparators[0].value, bool)
             or not isinstance(term.comparators[0].value, int)
         ):
-            raise ValueError(
-                "holding_bars must appear as 'holding_bars >= <int>' in an OR clause."
-            )
+            raise ValueError("holding_bars must appear as 'holding_bars >= <int>' in an OR clause.")
         value = int(term.comparators[0].value)
         bound = value if isinstance(term.ops[0], ast.GtE) else value + 1
         if bound < 1:
@@ -407,6 +501,8 @@ class Stage06DeclarativeCompiler:
 
     @staticmethod
     def topological_order(nodes: list[DagNodeSpec]) -> list[DagNodeSpec]:
+        if len({n.id for n in nodes}) != len(nodes):
+            raise ValueError("Duplicate DAG node ids.")
         node_map = {n.id: n for n in nodes}
         graph = {n.id: [inp for inp in n.inputs if inp in node_map] for n in nodes}
         try:
@@ -489,9 +585,8 @@ class Stage06DeclarativeCompiler:
         if sz.method == "INVERSE_VOLATILITY_TARGET":
             if sz.vol_input_node is None or sz.vol_input_node not in available_cols:
                 raise ValueError(f"Missing volatility node: '{sz.vol_input_node}'")
-            raw_weight = (
-                pl.col("position_side").cast(pl.Float64)
-                * (sz.target_annual_vol / pl.col(sz.vol_input_node).clip(lower_bound=0.05))
+            raw_weight = pl.col("position_side").cast(pl.Float64) * (
+                sz.target_annual_vol / pl.col(sz.vol_input_node).clip(lower_bound=0.05)
             )
         else:
             raw_weight = pl.col("position_side").cast(pl.Float64)
@@ -510,9 +605,7 @@ class Stage06DeclarativeCompiler:
                 .otherwise(pl.col("_unscaled_weight"))
                 .alias("target_weight"),
                 pl.col("last_funding_rate").alias("funding_rate"),
-                (
-                    (pl.col("close") / pl.col("close").shift(1).over("symbol")) - 1.0
-                )
+                ((pl.col("close") / pl.col("close").shift(1).over("symbol")) - 1.0)
                 .rolling_std(window_size=24, min_samples=2)
                 .over("symbol")
                 .fill_null(0.002)
@@ -526,25 +619,35 @@ class Stage06DeclarativeCompiler:
         target_dtype = pl.Float32 if node.dtype == "float32" else pl.Float64
         col0 = pl.col(node.inputs[0])
 
+        def _int_param(key: str, default: int | None = None) -> int:
+            if key not in node.params:
+                if default is None:
+                    raise ValueError(f"DAG node '{node.id}' ({node.op}) missing param '{key}'.")
+                return default
+            val = node.params[key]
+            if isinstance(val, bool) or float(val) != int(float(val)):
+                raise ValueError(f"DAG node '{node.id}' param '{key}' must be an integer.")
+            return int(float(val))
+
         if node.op == "LOG_RETURN":
-            lag = int(node.params.get("lag", 1))
+            lag = _int_param("lag", 1)
             expr = (col0 / col0.shift(lag)).log()
         elif node.op == "PCT_CHANGE":
-            lag = int(node.params.get("lag", 1))
+            lag = _int_param("lag", 1)
             expr = (col0 / col0.shift(lag)) - 1.0
         elif node.op == "ROLLING_STD":
-            win = int(node.params["window"])
-            min_p = int(node.params.get("min_periods", win))
+            win = _int_param("window")
+            min_p = _int_param("min_periods", win)
             ann = float(node.params.get("annualize_factor", 1.0))
             expr = col0.rolling_std(window_size=win, min_samples=min_p) * np.sqrt(ann)
         elif node.op == "ROLLING_ZSCORE":
-            win = int(node.params["window"])
-            min_p = int(node.params.get("min_periods", win))
+            win = _int_param("window")
+            min_p = _int_param("min_periods", win)
             mean_e = col0.rolling_mean(window_size=win, min_samples=min_p)
             std_e = col0.rolling_std(window_size=win, min_samples=min_p)
             expr = (col0 - mean_e) / std_e.clip(lower_bound=1e-12)
         elif node.op == "EMA":
-            span = int(node.params["window"])
+            span = _int_param("window")
             expr = col0.ewm_mean(span=span, adjust=False)
         elif node.op == "BOOK_SPREAD_BPS":
             bid = pl.col(node.inputs[0])
@@ -604,9 +707,9 @@ class Stage06DeclarativeCompiler:
             raw = signals.cast(pl.Float64) / float(n_active)
         else:
             safe_vol = volatilities.clip(lower_bound=1e-6)
-            raw = (
-                signals.cast(pl.Float64) * (sizing.target_annual_vol / safe_vol)
-            ) / float(n_active)
+            raw = (signals.cast(pl.Float64) * (sizing.target_annual_vol / safe_vol)) / float(
+                n_active
+            )
 
         clipped = raw.clip(-sizing.max_weight_per_asset, sizing.max_weight_per_asset)
         gross = float(clipped.abs().sum())
@@ -619,9 +722,14 @@ class Stage06DeclarativeCompiler:
         compiled_lf: pl.LazyFrame,
         parity_spec: ParityVerificationSpec,
     ) -> list[str]:
-        """Audit exact numeric parity against the manifest's reference cases."""
+        """Audit exact numeric parity against the manifest's reference cases.
+
+        Fail-closed: an artifact with no golden cases cannot prove parity
+        (docs/02 §7 requires at least one reference case), and the expected
+        signal is compared alongside nodes and weights.
+        """
         if not parity_spec.test_cases:
-            return []
+            return ["parity_verification.test_cases is empty: no golden vectors to audit"]
 
         errors: list[str] = []
         for tc in parity_spec.test_cases:
@@ -636,14 +744,26 @@ class Stage06DeclarativeCompiler:
             row = row_df.row(0, named=True)
             for node_name, expected_val in tc.expected_nodes.items():
                 actual_val = float(row[node_name])
-                if not np.isclose(actual_val, expected_val, atol=parity_spec.tolerance_atol):
+                if not np.isclose(
+                    actual_val, expected_val, atol=parity_spec.tolerance_atol, rtol=0.0
+                ):
                     errors.append(
                         f"Divergence in {node_name} ({tc.symbol} @ {tc.timestamp_utc}): "
                         f"expected={expected_val}, got={actual_val}"
                     )
+            side = int(row["position_side"])
+            actual_signal = "LONG" if side > 0 else "SHORT" if side < 0 else "FLAT"
+            if actual_signal != tc.expected_signal:
+                errors.append(
+                    f"Divergence in signal ({tc.symbol} @ {tc.timestamp_utc}): "
+                    f"expected={tc.expected_signal}, got={actual_signal}"
+                )
             actual_weight = float(row["target_weight"])
             if not np.isclose(
-                actual_weight, tc.expected_target_weight, atol=parity_spec.tolerance_atol
+                actual_weight,
+                tc.expected_target_weight,
+                atol=parity_spec.tolerance_atol,
+                rtol=0.0,
             ):
                 errors.append(
                     f"Divergence in target_weight ({tc.symbol}): "

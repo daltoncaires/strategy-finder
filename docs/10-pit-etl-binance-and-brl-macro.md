@@ -8,7 +8,7 @@ Cada fonte possui uma latência física de publicação que deve ser explicitame
 
 | Fonte / Dataset | Chave Temporal do Evento (`timestamp_us`) | Regra de Disponibilidade (`available_at_us`) |
 | --- | --- | --- |
-| **`klines_1m` / `mark_index_1m**` | Abertura da barra (`open_time_us`) | `close_time_us + 50_000` (50 ms após fechamento da vela). |
+| **`klines_1m` / `mark_index_1m**` | Fechamento da barra (`close_time_us`; a implementação usa o tempo de fechamento como `timestamp_us`, causal porque `available_at_us = close + 50ms` e o resample agrupa por `(ts // bar)`) | `close_time_us + 50_000` (50 ms após fechamento da vela). |
 | **`funding`** | Instante do corte (`funding_time_us`: `00:00`, `08:00`, `16:00 UTC`) | `funding_time_us + 100_000` (taxa efetiva liquidada). |
 | **`metrics` (Open Interest 5m)** | Timestamp do snapshot (`create_time_us`) | `create_time_us + 2_000_000` (latência real do endpoint `/futures/data/openInterestHist`). |
 | **`SELIC_EFFECTIVE_BRL` (SGS 11)** | Data de referência ($D$) | Fechamento do dia útil $D$ (`21:00 UTC` de $D$). |
@@ -51,6 +51,8 @@ class AtomicParquetWriter:
         self._row_group_size = row_group_size
         self._zstd_level = zstd_level
 
+    # NOTA (implementação): AtomicParquetWriter real é stateless —
+    # `write_sorted(df, target) -> sha256` (sem construtor root/store_schema).
     def write_partition(
         self,
         df: pl.DataFrame,
@@ -413,7 +415,7 @@ Restrições verificadas contra o bucket (`data/futures/um/monthly`):
   dependa de `best_bid`/`best_ask` — o filtro de universo e o painel PiT — precisa
   ficar dentro dessa janela. O arquivo de **2024-04 está truncado**: cobre apenas
   2024-04-01 00:00–06:47 UTC, então o último mês utilizável termina em 2024-04-01.
-- **`metrics` (open interest) não existe em granularidade mensal** para nenhum
+- **`metrics` (open interest) não existe em granularidade mensal** para nenhum símbolo na Vision; o ETL tenta o arquivo mensal e, em 404, consolida os arquivos **diários** do mês (`um/daily/metrics/<SYMBOL>/<SYMBOL>-metrics-<YYYY-MM-DD>.zip`). **Nota:**
   símbolo; só há o arquivo diário. Sem o dataset, o painel emite
   `open_interest_usdt` nulo (o CTE `oi` é substituído por um conjunto vazio) e o
   `depth-coverage`/`incomplete` continuam válidos.

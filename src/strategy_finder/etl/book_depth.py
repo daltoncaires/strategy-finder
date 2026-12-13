@@ -18,9 +18,9 @@ import polars as pl
 
 _LEVEL_COLUMNS = ("timestamp_us", "symbol", "side", "price", "qty")
 _DEPTH_SCHEMA: dict[str, pl.DataType] = {
-    "timestamp_us": pl.Int64,
-    "symbol": pl.Utf8,
-    "depth_10bps_usdt": pl.Float64,
+    "timestamp_us": pl.Int64(),
+    "symbol": pl.Utf8(),
+    "depth_10bps_usdt": pl.Float64(),
 }
 
 
@@ -72,7 +72,7 @@ def aggregate_depth_10bps(levels: pl.DataFrame, bps: float = 10.0) -> pl.DataFra
             .over(keys)
             .alias("_best_ask"),
         )
-        .with_columns((((pl.col("_best_bid") + pl.col("_best_ask")) / 2.0)).alias("_mid"))
+        .with_columns(((pl.col("_best_bid") + pl.col("_best_ask")) / 2.0).alias("_mid"))
     )
     band = bps / 10_000.0
     within_band = pl.when(
@@ -100,9 +100,7 @@ class ParquetL2DepthSource:
         self._root = Path(root)
 
     def load_levels(self, symbol: str, year: int, month: int) -> pl.DataFrame | None:
-        partition = (
-            self._root / f"symbol={symbol}" / f"year={year:04d}" / f"month={month:02d}"
-        )
+        partition = self._root / f"symbol={symbol}" / f"year={year:04d}" / f"month={month:02d}"
         files = sorted(partition.glob("*.parquet")) if partition.is_dir() else []
         if not files:
             return None
@@ -132,12 +130,16 @@ def enrich_book_ticker_depth(
     if depth.is_empty():
         return book.with_columns(pl.lit("L1_PROXY").alias("depth_source"))
 
-    joined = book.rename({"depth_10bps_usdt": "l1_depth_usdt"}).sort("timestamp_us").join_asof(
-        depth.sort("timestamp_us"),
-        on="timestamp_us",
-        by="symbol",
-        strategy="backward",
-        check_sortedness=False,
+    joined = (
+        book.rename({"depth_10bps_usdt": "l1_depth_usdt"})
+        .sort("timestamp_us")
+        .join_asof(
+            depth.sort("timestamp_us"),
+            on="timestamp_us",
+            by="symbol",
+            strategy="backward",
+            check_sortedness=False,
+        )
     )
     return joined.with_columns(
         pl.coalesce([pl.col("depth_10bps_usdt"), pl.col("l1_depth_usdt")]).alias(
@@ -152,16 +154,17 @@ def enrich_book_ticker_depth(
 
 def depth_coverage(lakehouse_root: Path | str) -> dict[str, float | int]:
     """Summarise how much of the ingested bookTicker data carries real L2 depth."""
-    base = (
-        Path(lakehouse_root)
-        / "curated_pit"
-        / "exchange=binance_usdm"
-        / "dataset=book_ticker"
-    )
+    base = Path(lakehouse_root) / "curated_pit" / "exchange=binance_usdm" / "dataset=book_ticker"
     files = sorted(base.glob("**/*.parquet"))
     if not files:
         return {"rows": 0, "l2_rows": 0, "l1_rows": 0, "l2_share": 0.0}
-    frame = pl.scan_parquet([str(path) for path in files]).select("depth_source").collect()
+    scanned = pl.scan_parquet([str(path) for path in files])
+    if "depth_source" not in scanned.collect_schema().names():
+        # Legacy partitions predate depth_source: report them as L1 proxies
+        # honestly instead of crashing on a missing column.
+        total = scanned.select(pl.len()).collect().item()
+        return {"rows": int(total), "l2_rows": 0, "l1_rows": int(total), "l2_share": 0.0}
+    frame = scanned.select("depth_source").collect()
     counts = dict(frame.group_by("depth_source").len().iter_rows())
     l2_rows = int(counts.get("L2_10BPS", 0))
     l1_rows = int(counts.get("L1_PROXY", 0))

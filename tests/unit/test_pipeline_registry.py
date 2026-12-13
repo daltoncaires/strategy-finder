@@ -58,7 +58,7 @@ def _deps(**overrides: object) -> PipelineDependencies:
     base: dict[str, object] = {
         "feasibility_input": _feasibility(),
         "planned_bars": 3_000,
-        "calibration_hash": "calib",
+        "calibration_hash": "c" * 64,
         "calibration_passed": True,
         "compiler": SimpleNamespace(stage_name="compiler"),
         "engine": SimpleNamespace(stage_name="engine"),
@@ -67,8 +67,14 @@ def _deps(**overrides: object) -> PipelineDependencies:
         "stage10": SimpleNamespace(stage_name="stage10"),
         "intelligence_brief": IntelligenceBrief(
             mechanism_family="FUNDING_IMBALANCE",
-            market_friction="Funding forces leveraged carry to converge.",
+            market_friction=(
+                "Perpetual funding payments every eight hours force crowded leveraged "
+                "carry positions to converge toward the underlying index over time."
+            ),
             literature_ref="TEST_REF",
+            falsification_criterion=(
+                "Funding extremes must not predict positive net returns after fees."
+            ),
         ),
     }
     base.update(overrides)
@@ -110,8 +116,15 @@ def test_stage01_discovers_from_literature_catalog(tmp_path: Path) -> None:
                 "records": [
                     {
                         "mechanism_family": "LIQUIDATION_CASCADE",
-                        "market_friction": "Forced liquidations create order-flow imbalance.",
-                        "falsification_criterion": "Liquidation bursts must not revert.",
+                        "market_friction": (
+                            "Forced liquidations of over-leveraged perpetual positions create "
+                            "transient, one-sided order-flow imbalance that exhausts itself "
+                            "once margin calls clear."
+                        ),
+                        "falsification_criterion": (
+                            "Liquidation bursts must not predict mean reversion "
+                            "beyond round-trip costs."
+                        ),
                         "literature_ref": "TEST_LIQ",
                     }
                 ]
@@ -161,9 +174,7 @@ def test_stage08_accepts_matrix_or_provider() -> None:
     }
     assert "dsr" in direct_outcome.evidence_payload
 
-    provided = build_stage_registry(
-        _deps(stage08_returns_provider=lambda _ctx: matrix)
-    )
+    provided = build_stage_registry(_deps(stage08_returns_provider=lambda _ctx: matrix))
     provided_outcome = provided[CampaignState.SIMULATION_COMPLETED].execute(_CTX)
     assert provided_outcome.next_state == direct_outcome.next_state
 
@@ -175,7 +186,9 @@ def test_stage08_without_returns_fails_closed() -> None:
 
 
 def test_stage09_lambda_qualifies_economically() -> None:
-    registry = build_stage_registry(_deps())
+    # Static placeholder path requires the explicit opt-out; the default
+    # derive-from-simulation path refuses to qualify without campaign returns.
+    registry = build_stage_registry(_deps(derive_econ_from_sim=False))
     outcome = registry[CampaignState.STATISTICALLY_VALIDATED].execute(_CTX)
     assert outcome.next_state == CampaignState.ECONOMICALLY_QUALIFIED
 
@@ -203,8 +216,15 @@ async def test_stage01_runs_stage02_when_catalog_is_wired(tmp_path: Path) -> Non
                 "records": [
                     {
                         "mechanism_family": "LIQUIDATION_CASCADE",
-                        "market_friction": "Forced liquidations create order-flow imbalance.",
-                        "falsification_criterion": "Liquidation bursts must not revert.",
+                        "market_friction": (
+                            "Forced liquidations of over-leveraged perpetual positions create "
+                            "transient, one-sided order-flow imbalance that exhausts itself "
+                            "once margin calls clear."
+                        ),
+                        "falsification_criterion": (
+                            "Liquidation bursts must not predict mean reversion "
+                            "beyond round-trip costs."
+                        ),
                         "literature_ref": "TEST_LIQ",
                     }
                 ]

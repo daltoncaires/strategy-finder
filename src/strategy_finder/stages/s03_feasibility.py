@@ -31,6 +31,26 @@ class Stage03EconomicFeasibility:
     """Fail-closed pre-simulation feasibility gate."""
 
     def execute(self, inp: FeasibilityInput) -> StageOutcome:
+        if not 0.0 <= inp.maker_ratio <= 1.0:
+            raise ValueError("maker_ratio must lie in [0, 1]")
+        if inp.usd_brl_rate <= 0.0 or not math.isfinite(inp.usd_brl_rate):
+            raise ValueError("usd_brl_rate must be > 0")
+        if inp.initial_capital_brl <= 0.0:
+            raise ValueError("initial_capital_brl must be > 0")
+        if inp.target_concurrent_positions < 1:
+            raise ValueError("target_concurrent_positions must be >= 1")
+        if inp.max_gross_leverage <= 0.0 or inp.adv_30d_usdt <= 0.0 or inp.min_notional_usdt < 0.0:
+            raise ValueError(
+                "max_gross_leverage/adv_30d_usdt must be > 0 and min_notional_usdt >= 0"
+            )
+        if (
+            inp.median_spread_bps < 0.0
+            or inp.bar_volatility_pct < 0.0
+            or inp.avg_holding_bars <= 0.0
+        ):
+            raise ValueError(
+                "median_spread_bps/bar_volatility_pct must be >= 0 and avg_holding_bars > 0"
+            )
         initial_usdt = (inp.initial_capital_brl / inp.usd_brl_rate) * 0.999
         usable_notional = initial_usdt * inp.max_gross_leverage * 0.85
         per_slot_usdt = usable_notional / max(1, inp.target_concurrent_positions)

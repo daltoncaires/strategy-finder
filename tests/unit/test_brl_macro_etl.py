@@ -49,11 +49,13 @@ def _etl(tmp_path: Path) -> BrazilianMacroBenchmarkETL:
 
 
 async def test_builds_tesouro_partition_with_macro_joins(tmp_path: Path) -> None:
-    hashes = await _etl(tmp_path).build_and_persist_benchmarks(
-        date(2026, 1, 1), date(2026, 1, 31)
-    )
+    hashes = await _etl(tmp_path).build_and_persist_benchmarks(date(2026, 1, 1), date(2026, 1, 31))
 
-    assert set(hashes) == {"2026"}
+    assert set(hashes) == {
+        "TESOURO_SELIC_NET_BRL:2026",
+        "SELIC_EFFECTIVE_BRL:2026",
+        "SELIC_TARGET_BRL:2026",
+    }
     target = (
         tmp_path
         / "curated_pit"

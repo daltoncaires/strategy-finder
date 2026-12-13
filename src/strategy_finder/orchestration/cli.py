@@ -9,7 +9,7 @@ import json
 import os
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -19,7 +19,6 @@ import typer
 import yaml
 
 from strategy_finder.orchestration.config import (
-    BracketTier,
     CampaignConfig,
     load_campaign_config,
 )
@@ -44,9 +43,16 @@ def _configure(
 
 
 def _db_url() -> str:
-    return os.environ.get(
-        "STRATEGY_FINDER_DB_URL",
-        "postgresql+asyncpg://postgres:postgres@localhost:5432/strategy_finder",
+    url = os.environ.get("STRATEGY_FINDER_DB_URL")
+    if url:
+        return url
+    if os.environ.get("STRATEGY_FINDER_ALLOW_DEFAULT_DB_URL") == "1":
+        # Explicit local-dev opt-in only; silent credential defaults defeat
+        # the fail-closed invariant (AGENTS §1.1) when the env file is absent.
+        return "postgresql+asyncpg://postgres:postgres@localhost:5432/strategy_finder"
+    raise RuntimeError(
+        "STRATEGY_FINDER_DB_URL is not set; refusing to fall back to default "
+        "credentials (set STRATEGY_FINDER_ALLOW_DEFAULT_DB_URL=1 for local dev)"
     )
 
 
@@ -65,7 +71,11 @@ def init_db() -> None:
     from alembic import command
     from alembic.config import Config
 
-    cfg = Config("alembic.ini")
+    # Resolve alembic.ini relative to the repository root (this file lives in
+    # src/strategy_finder/orchestration/), not the process CWD, so init-db
+    # works from any directory (deploy units no longer mask this).
+    repo_root = Path(__file__).resolve().parents[3]
+    cfg = Config(str(repo_root / "alembic.ini"))
     cfg.set_main_option("sqlalchemy.url", _db_url())
     command.upgrade(cfg, "head")
     typer.echo("Governance schema migrated to head.")
@@ -106,8 +116,7 @@ def etl_binance(
     )
     for r in records:
         typer.echo(
-            f"{r.dataset} {r.symbol} {r.year}-{r.month:02d} "
-            f"rows={r.row_count} sha={r.sha256[:12]}"
+            f"{r.dataset} {r.symbol} {r.year}-{r.month:02d} rows={r.row_count} sha={r.sha256[:12]}"
         )
 
 
@@ -266,10 +275,10 @@ def calibrate(
     panel: Path = typer.Option(..., help="Real PiT base panel Parquet"),
     manifest: Path = typer.Option(..., help="StrategyManifest v1 YAML (variant spec)"),
     work_dir: Path = typer.Option(Path("calibration_out")),
-    trials: int = typer.Option(10, min=1, help="Trials per regime"),
+    trials: int = typer.Option(50, min=1, help="Trials per regime (docs/04 requires 50)"),
     usd_brl: float = typer.Option(5.5, min=0.0, help="USD/BRL rate for the ledger"),
     register: bool = typer.Option(
-        True, "--register/--no-register", help="Persist hash in PostgreSQL"
+        False, "--register/--no-register", help="Persist hash in PostgreSQL (opt-in)"
     ),
 ) -> None:
     """Run the Spike-and-Recovery calibration suite and print the certification hash."""
@@ -347,8 +356,13 @@ def _parse_symbols(symbols: str | None, symbols_file: Path | None) -> list[str]:
 
 
 def _month_range(start: str, end: str) -> list[tuple[int, int]]:
-    start_year, start_month = (int(part) for part in start.split("-"))
-    end_year, end_month = (int(part) for part in end.split("-"))
+    try:
+        start_year, start_month = (int(part) for part in start.split("-"))
+        end_year, end_month = (int(part) for part in end.split("-"))
+    except ValueError as exc:
+        raise typer.BadParameter(f"Months must look like YYYY-MM, got {start!r}..{end!r}.") from exc
+    if (start_year, start_month) > (end_year, end_month):
+        raise typer.BadParameter(f"Start month {start!r} is after end month {end!r}.")
     if not 1 <= start_month <= 12 or not 1 <= end_month <= 12:
         raise typer.BadParameter("Months must be between 01 and 12.")
     months: list[tuple[int, int]] = []
@@ -361,9 +375,7 @@ def _month_range(start: str, end: str) -> list[tuple[int, int]]:
     return months
 
 
-def _partition_path(
-    lakehouse: Path, dataset: str, symbol: str, year: int, month: int
-) -> Path:
+def _partition_path(lakehouse: Path, dataset: str, symbol: str, year: int, month: int) -> Path:
     return (
         Path(lakehouse)
         / "curated_pit"
@@ -376,9 +388,7 @@ def _partition_path(
     )
 
 
-def _partition_exists(
-    lakehouse: Path, dataset: str, symbol: str, year: int, month: int
-) -> bool:
+def _partition_exists(lakehouse: Path, dataset: str, symbol: str, year: int, month: int) -> bool:
     return _partition_path(lakehouse, dataset, symbol, year, month).exists()
 
 
@@ -404,15 +414,16 @@ def _returns_provider(cfg: CampaignConfig) -> Any:
             matrix = frame["net_return"].to_numpy().reshape(-1, 1).astype(np.float64)
             best = 0 if matrix.shape[1] == 1 else cfg.stage08_best_variant_idx
             best = min(max(best, 0), matrix.shape[1] - 1)
-            return ReturnsBundle(matrix=matrix, best_variant_idx=best)
+            return ReturnsBundle(
+                matrix=matrix,
+                best_variant_idx=best,
+                campaign_id=(str(ctx.campaign_id) if ctx is not None else None),
+            )
 
         series: list[np.ndarray] = []
         liquidated: list[bool] = []
         for variant_index in cfg.variant_indices:
-            path = (
-                Path(cfg.returns_dir)
-                / f"{ctx.campaign_id}_v{variant_index:03d}_returns.parquet"
-            )
+            path = Path(cfg.returns_dir) / f"{ctx.campaign_id}_v{variant_index:03d}_returns.parquet"
             if not path.exists():
                 raise RuntimeError(f"Stage 07 returns not found: {path}")
             frame = pl.read_parquet(path)
@@ -430,18 +441,24 @@ def _returns_provider(cfg: CampaignConfig) -> Any:
             payload = json.loads(winner_path.read_text(encoding="utf-8"))
             position = int(payload.get("best_variant_position", -1))
             if 0 <= position < matrix.shape[1]:
-                return ReturnsBundle(matrix=matrix, best_variant_idx=position)
+                return ReturnsBundle(
+                    matrix=matrix,
+                    best_variant_idx=position,
+                    campaign_id=(str(ctx.campaign_id) if ctx is not None else None),
+                )
 
         def _sharpe(column: np.ndarray) -> float:
             tail = column[1:]
             std = float(np.std(tail, ddof=1)) if tail.size > 1 else 0.0
             return float(np.mean(tail) / std) if std > 1e-12 else 0.0
 
-        survivors = [i for i, flag in enumerate(liquidated) if not flag] or list(
-            range(len(series))
-        )
+        survivors = [i for i, flag in enumerate(liquidated) if not flag] or list(range(len(series)))
         best = max(survivors, key=lambda i: _sharpe(series[i]))
-        return ReturnsBundle(matrix=matrix, best_variant_idx=best)
+        return ReturnsBundle(
+            matrix=matrix,
+            best_variant_idx=best,
+            campaign_id=(str(ctx.campaign_id) if ctx is not None else None),
+        )
 
     return _provider
 
@@ -453,7 +470,20 @@ def _emit_run_alerts(metrics: Any, cfg: Any) -> list[dict[str, Any]]:
     alerts = metrics.alerts(thresholds)
     for alert in alerts:
         logger.warning("run_alert", **alert)
-    return alerts
+    return [dict(a) for a in alerts]
+
+
+def _embargo_from_manifest(manifest_doc: dict[str, Any]) -> int | None:
+    """CPCV embargo = 2 * max holding bars declared in the manifest exits."""
+    import re as _re
+
+    from strategy_finder.stages.s08_scientific_validation import derive_embargo_bars
+
+    text = str(manifest_doc)
+    matches = [int(m) for m in _re.findall(r"holding_bars\s*>=\s*(\d+)", text)]
+    if not matches:
+        return None
+    return derive_embargo_bars(max(matches))
 
 
 def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> Any:
@@ -502,26 +532,23 @@ def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> An
             root,
             memory_limit=cfg.duckdb_memory_limit,
             threads=cfg.duckdb_threads,
+            preserve_insertion_order=cfg.duckdb_preserve_insertion_order,
         ),
         manifest_store=store,
     )
-    brackets = cfg.brackets or {
-        "default": [
-            BracketTier(
-                notional_cap_usdt=None,
-                mmr=0.005,
-                ma=0.0,
-                max_leverage=100.0,
-            )
-        ]
-    }
+    if not cfg.brackets:
+        # Fail closed: a permissive synthetic 100x bracket would understate
+        # maintenance margin for every symbol (docs/07 tier ladders are real).
+        raise ValueError(
+            "Campaign config must define per-symbol margin brackets (brackets:); "
+            "refusing to simulate with a synthetic default bracket."
+        )
+    brackets = cfg.brackets
     brackets_by_symbol: dict[str, list[NotionalMarginBracket]] = {}
     for symbol, tiers in brackets.items():
         brackets_by_symbol[symbol] = [
             NotionalMarginBracket(
-                float("inf")
-                if tier.notional_cap_usdt is None
-                else float(tier.notional_cap_usdt),
+                float("inf") if tier.notional_cap_usdt is None else float(tier.notional_cap_usdt),
                 float(tier.mmr),
                 float(tier.ma),
                 float(tier.max_leverage),
@@ -539,18 +566,27 @@ def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> An
     sim_usd_brl = float(cfg.usd_brl_rate)
     if macro_overrides and macro_overrides.get("usd_brl_entry_ask"):
         sim_usd_brl = float(macro_overrides["usd_brl_entry_ask"])
+    _exec_policy = manifest_doc.get("execution_policy") or {}
+    _sizing = (manifest_doc.get("signal_and_sizing") or {}).get("sizing") or {}
     engine = Stage07UniversalResearchEngine(
         data_loader=CachePanelLoader(Path(cfg.cache_dir)),
         brackets_by_symbol=brackets_by_symbol,
         output_dir=Path(cfg.returns_dir),
-        micro_cfg=MicrostructureConfig(usd_brl_initial_rate=sim_usd_brl),
+        micro_cfg=MicrostructureConfig(
+            usd_brl_initial_rate=sim_usd_brl,
+            max_slippage_bps=_exec_policy.get("max_slippage_bps"),
+            max_book_participation=_exec_policy.get("max_book_participation"),
+            min_notional_buffer_mult=float(_sizing.get("min_notional_buffer_mult", 1.0)),
+        ),
         variant_indices=cfg.variant_indices,
     )
     signer = SshManifestSigner(
         private_key_path=Path(cfg.signer_private_key).expanduser(),
         allowed_signers_file=Path(cfg.allowed_signers).expanduser(),
     )
-    literature_source = None
+    from strategy_finder.stages.s01_economic_intelligence import LiteratureSource
+
+    literature_source: LiteratureSource | None = None
     if cfg.literature_catalog:
         literature_source = JsonLiteratureCatalog(Path(cfg.literature_catalog))
     elif cfg.literature_url:
@@ -572,6 +608,8 @@ def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> An
         compiler=compiler,
         engine=engine,
         stage08_validator=Stage08ScientificValidation(stage08_config_for(cadence)),
+        stage08_embargo_bars=_embargo_from_manifest(manifest_doc),
+        target_cadence=cadence,
         econ_inputs=BRLAccountingInputs(**cfg.econ.model_dump()),
         stage10=Stage10DecisionKnowledge(
             manifest_builder=StaticManifestBuilder(Path(cfg.production_manifest)),
@@ -580,6 +618,9 @@ def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> An
         stage08_returns_provider=_returns_provider(cfg),
         stage08_best_variant_idx=cfg.stage08_best_variant_idx,
         stage08_historical_trials=cfg.stage08_historical_trials,
+        stage08_historical_trials_provider=(
+            (lambda ctx: repo.sum_historical_trials(ctx.campaign_id)) if repo is not None else None
+        ),
         stage08_perturbed_oos_sharpe=cfg.stage08_perturbed_oos_sharpe,
         derive_econ_from_sim=cfg.derive_econ_from_sim,
         macro_overrides=macro_overrides,
@@ -611,7 +652,9 @@ def discover_hypotheses(
                 allocated_compute_budget_sec=0.0,
                 consumed_compute_sec=0.0,
             )
-            outcome = registry[CampaignState.INTELLIGENCE_DRAFT].execute(ctx)
+            from typing import cast as _cast
+
+            outcome = _cast(Any, registry[CampaignState.INTELLIGENCE_DRAFT]).execute(ctx)
             if inspect.isawaitable(outcome):
                 outcome = await outcome
             return outcome
@@ -633,11 +676,12 @@ def create_campaign(
 
     async def _run() -> UUID:
         try:
-            return await repo.create_campaign(
+            created = await repo.create_campaign(
                 hypothesis_code,
                 initial_capital_brl=initial_capital_brl,
                 allocated_compute_budget_sec=compute_budget_sec,
             )
+            return UUID(str(created))
         finally:
             await engine.dispose()
 
@@ -673,7 +717,7 @@ def run_campaign(
         try:
             deps = _build_deps(cfg, repo)
             runner = ScientificPipelineRunner(
-                repo, build_stage_registry(deps), metrics=metrics
+                repo, cast(Any, build_stage_registry(deps)), metrics=metrics
             )
             return await runner.run_campaign_until_stop(UUID(campaign_id))
         finally:
@@ -732,7 +776,7 @@ def run_queue(
                 for campaign_id in campaign_ids:
                     deps = _build_deps(cfg, repo)
                     runner = ScientificPipelineRunner(
-                        repo, build_stage_registry(deps), metrics=metrics
+                        repo, cast(Any, build_stage_registry(deps)), metrics=metrics
                     )
                     ctx = await runner.run_campaign_until_stop(campaign_id)
                     results.append(
@@ -743,6 +787,10 @@ def run_queue(
                         }
                     )
                 iteration += 1
+                if until_empty and len(campaign_ids) < limit:
+                    # Short batch => queue drained; do not sleep a full
+                    # interval before the empty poll that ends the drain.
+                    break
                 if until_empty or iteration < iterations:
                     await asyncio.sleep(sleep_seconds)
         finally:
@@ -765,12 +813,19 @@ def ratify_prod(
     manifest: Path = typer.Option(..., help="Signed manifest YAML"),
     signature: Path = typer.Option(..., help="Human SSH signature blob"),
     identity: str = typer.Option(..., help="Signer identity in allowed_signers"),
-    capital_brl: float = typer.Option(..., help="Ratified capital ceiling in BRL"),
+    capital_brl: float = typer.Option(..., min=5000.0, help="Ratified capital ceiling in BRL"),
     allowed_signers: Path = typer.Option(
         Path("~/.ssh/allowed_signers").expanduser(), help="allowed_signers file"
     ),
 ) -> None:
-    """Verify the human SSH co-signature and promote SHADOW -> PRODUCTION."""
+    """Verify BOTH signatures over the same digest and promote SHADOW -> PRODUCTION.
+
+    docs/12/14: PRODUCTION requires the compiler signature issued at
+    Stage 10 (stored in the governance catalog) *and* the human
+    ratification over the identical manifest bytes.  The capital ceiling
+    is bound cryptographically because ratification refuses any manifest
+    whose ``metadata.allocated_capital_brl`` differs from ``--capital-brl``.
+    """
     from strategy_finder.adapters.ssh_signer import (
         SignedManifestEnvelope,
         SshManifestSigner,
@@ -789,7 +844,18 @@ def ratify_prod(
     if not signer.verify_manifest_signature(manifest_yaml, env):
         raise typer.BadParameter("Invalid human SSH ratification signature.")
 
-    artifact_id = str(yaml.safe_load(manifest_yaml)["metadata"]["artifact_id"])
+    document = yaml.safe_load(manifest_yaml) or {}
+    metadata = document.get("metadata") or {}
+    artifact_id = str(metadata.get("artifact_id") or "")
+    if not artifact_id:
+        raise typer.BadParameter("Manifest metadata.artifact_id is required.")
+    manifest_capital = metadata.get("allocated_capital_brl")
+    if manifest_capital is None or float(manifest_capital) != float(capital_brl):
+        raise typer.BadParameter(
+            "Manifest metadata.allocated_capital_brl must be present and equal "
+            f"--capital-brl ({capital_brl:g}); refusing to ratify an unbound ceiling."
+        )
+
     repo, engine = _make_repo(_db_url())
 
     async def _promote() -> Any:
@@ -799,13 +865,38 @@ def ratify_prod(
                 raise typer.BadParameter(
                     f"Campaign must be in 10_ADMITTED_SHADOW, found {ctx.current_state.value}"
                 )
-            await repo.register_admitted_strategy(
+            row = await repo.fetch_admitted_strategy(artifact_id)
+            if row is None:
+                raise typer.BadParameter(
+                    f"No admitted strategy found for artifact '{artifact_id}'."
+                )
+            if str(row["campaign_id"]) != str(ctx.campaign_id):
+                raise typer.BadParameter("Admitted artifact is bound to a different campaign.")
+            if str(row["manifest_sha256"]) != env.payload_sha256:
+                raise typer.BadParameter(
+                    "Manifest digest does not match the admitted (compiler-signed) "
+                    "manifest in the catalog; refusing promotion."
+                )
+            compiler_blob = row.get("compiler_signature_blob") or row.get("ssh_signature_blob")
+            compiler_identity = (
+                row.get("compiler_signer_identity") or "strategy-finder-compiler@local"
+            )
+            if not compiler_blob:
+                raise typer.BadParameter("Admitted artifact has no compiler signature.")
+            compiler_env = SignedManifestEnvelope(
+                payload_sha256=str(row["manifest_sha256"]),
+                signer_identity=str(compiler_identity),
+                namespace=SshManifestSigner.COMPILER_NAMESPACE,
+                signature_blob=str(compiler_blob),
+            )
+            if not signer.verify_manifest_signature(str(row["manifest_yaml"]), compiler_env):
+                raise typer.BadParameter(
+                    "Stored compiler signature does not verify over the admitted manifest."
+                )
+            await repo.ratify_admitted_strategy(
                 artifact_id=artifact_id,
-                campaign_id=ctx.campaign_id,
-                manifest_yaml=manifest_yaml,
-                manifest_sha256=env.payload_sha256,
-                ssh_signature_blob=env.signature_blob,
-                deployment_stage="PRODUCTION",
+                human_signature_blob=env.signature_blob,
+                human_signer_identity=identity,
                 allocated_capital_brl=capital_brl,
             )
             return await repo.commit_stage(
@@ -817,6 +908,8 @@ def ratify_prod(
                     evidence_payload={
                         "manifest_sha256": env.payload_sha256,
                         "allocated_capital_brl": capital_brl,
+                        "human_signer_identity": identity,
+                        "compiler_signer_identity": str(compiler_identity),
                     },
                 ),
                 actor=identity,

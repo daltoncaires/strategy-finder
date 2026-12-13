@@ -40,8 +40,9 @@ class DuckDBParquetLakehouse:
     def __init__(
         self,
         lakehouse_root: Path,
-        memory_limit: str = "16GB",
-        threads: int = 8,
+        memory_limit: str = "4GB",
+        threads: int = 4,
+        preserve_insertion_order: bool = False,
     ) -> None:
         self._root = lakehouse_root.resolve()
         self._memory_limit = memory_limit
@@ -51,7 +52,6 @@ class DuckDBParquetLakehouse:
         con = duckdb.connect(database=":memory:")
         con.execute(f"SET memory_limit = '{self._memory_limit}';")
         con.execute(f"SET threads = {self._threads};")
-        con.execute("SET enable_object_cache = true;")
         return con
 
     def resolve_rolling_universe(

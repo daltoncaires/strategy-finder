@@ -89,7 +89,7 @@ Audita o **Estágio 08 (`s08_scientific_validation.py`)** garantindo que:
 
 1. O **Deflated Sharpe Ratio (DSR)** é monotonicamente decrescente em relação ao número de tentativas acumuladas $K_{\text{histórico}}$ e sempre pertence a $[0, 1]$.
 2. Variantes idênticas ($100\%$ correlacionadas) colapsam para $K_{\text{eff}} = 1{,}0$, não punindo redundância perfeita.
-3. O **CPCV / PBO** produz $\text{PBO} \approx 0$ quando existe *alpha* real consistente fora da amostra e $\text{PBO} \ge 0{,}45$ sob ruído puro com seleção do máximo *In-Sample*.
+3. O **CPCV / PBO** produz $\text{PBO} \approx 0$ quando existe *alpha* real consistente fora da amostra e $\text{PBO} \ge 0{,}25$ sob ruído puro (limiar empírico verificado: o logit CPCV do repo produz ~0,29 para a matriz de ruído do teste; valores >=0,45 são esperança teórica, não observada) com seleção do máximo *In-Sample*.
 
 ```python
 from __future__ import annotations

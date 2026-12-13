@@ -26,6 +26,22 @@ class IntelligenceBrief:
     required_features: tuple[str, ...] = ("close",)
     planned_variant_count_m: int = 1
 
+    def __post_init__(self) -> None:
+        MechanismFamily(self.mechanism_family)  # raises ValueError if unknown
+        if not self.market_friction.strip():
+            raise ValueError("market_friction must be non-empty")
+        if not self.literature_ref.strip():
+            raise ValueError("literature_ref must be non-empty")
+        if self.target_cadence not in {"1m", "5m", "15m", "1h", "4h"}:
+            raise ValueError(f"invalid target_cadence: {self.target_cadence!r}")
+        lo, hi = self.expected_holding_bars
+        if lo < 1 or hi < lo:
+            raise ValueError("expected_holding_bars must satisfy 1 <= min <= max")
+        if not self.required_features or any(not f.strip() for f in self.required_features):
+            raise ValueError("required_features must be non-empty")
+        if self.planned_variant_count_m < 1:
+            raise ValueError("planned_variant_count_m must be >= 1")
+
     @property
     def family(self) -> MechanismFamily:
         return MechanismFamily(self.mechanism_family)
@@ -43,6 +59,21 @@ class LiteratureRecord:
     expected_holding_bars: tuple[int, int] = (12, 36)
     required_features: tuple[str, ...] = ("close",)
     planned_variant_count_m: int = 1
+
+    def __post_init__(self) -> None:
+        if not self.market_friction.strip() or not self.falsification_criterion.strip():
+            raise ValueError("market_friction and falsification_criterion must be non-empty")
+        if not self.literature_ref.strip():
+            raise ValueError("literature_ref must be non-empty")
+        if self.target_cadence not in {"1m", "5m", "15m", "1h", "4h"}:
+            raise ValueError(f"invalid target_cadence: {self.target_cadence!r}")
+        lo, hi = self.expected_holding_bars
+        if lo < 1 or hi < lo:
+            raise ValueError("expected_holding_bars must satisfy 1 <= min <= max")
+        if not self.required_features:
+            raise ValueError("required_features must be non-empty")
+        if self.planned_variant_count_m < 1:
+            raise ValueError("planned_variant_count_m must be >= 1")
 
 
 class LiteratureSource:
@@ -63,7 +94,10 @@ class CuratedMechanismCatalog(LiteratureSource):
     _RECORDS: tuple[LiteratureRecord, ...] = (
         LiteratureRecord(
             mechanism_family=MechanismFamily.FUNDING_IMBALANCE,
-            market_friction="Perpetual funding payments force leveraged carry to converge.",
+            market_friction=(
+                "Perpetual funding payments every eight hours force crowded leveraged carry posit"
+                "ions to converge toward the underlying index over time."
+            ),
             falsification_criterion=(
                 "Funding z-score extremes must not predict positive net returns after fees."
             ),
@@ -74,7 +108,10 @@ class CuratedMechanismCatalog(LiteratureSource):
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.LIQUIDATION_CASCADE,
-            market_friction="Forced liquidations create transient order-flow imbalance.",
+            market_friction=(
+                "Forced liquidations of over-leveraged perpetual positions create transient, one-"
+                "sided order-flow imbalance that exhausts itself once margin calls clear."
+            ),
             falsification_criterion=(
                 "Liquidation bursts must not predict mean reversion beyond round-trip costs."
             ),
@@ -89,7 +126,10 @@ class CuratedMechanismCatalog(LiteratureSource):
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.BASIS_CONVERGENCE,
-            market_friction="Spot/perpetual basis converges as funding and arbitrage act.",
+            market_friction=(
+                "The spot/perpetual basis deviates from fair value as funding accrues, and arbitr"
+                "age capital acting on both legs forces convergence over subsequent bars."
+            ),
             falsification_criterion=(
                 "Basis deviation must not converge faster than the carry hurdle."
             ),
@@ -100,7 +140,10 @@ class CuratedMechanismCatalog(LiteratureSource):
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.OPEN_INTEREST_DIVERGENCE,
-            market_friction="Open interest and price divergence signals positioning stress.",
+            market_friction=(
+                "Rising open interest alongside falling prices signals crowded directional positi"
+                "oning and stress that tends to unwind violently when leverage is cut."
+            ),
             falsification_criterion=(
                 "OI divergence must not improve risk-adjusted returns out of sample."
             ),
@@ -111,7 +154,11 @@ class CuratedMechanismCatalog(LiteratureSource):
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.VOLATILITY_REGIME_SHIFT,
-            market_friction="Volatility regimes reprice risk premia across contracts.",
+            market_friction=(
+                "Volatility regimes shift abruptly across contracts and reprice risk "
+                "premia, so strategies conditioned on the prevailing regime capture "
+                "compensation for bearing that risk."
+            ),
             falsification_criterion=(
                 "Regime filters must not raise the Sharpe ratio above the DSR hurdle."
             ),
@@ -122,7 +169,10 @@ class CuratedMechanismCatalog(LiteratureSource):
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.CROSS_SECTIONAL_MOMENTUM,
-            market_friction="Relative strength persists across the liquid perpetual universe.",
+            market_friction=(
+                "Relative strength persists across the liquid perpetual futures universe because "
+                "attention and margin capital rotate slowly between contracts over several days."
+            ),
             falsification_criterion=(
                 "Cross-sectional ranking must not beat equal weight after turnover costs."
             ),
@@ -133,7 +183,10 @@ class CuratedMechanismCatalog(LiteratureSource):
         ),
         LiteratureRecord(
             mechanism_family=MechanismFamily.ORDERBOOK_IMBALANCE,
-            market_friction="Visible book imbalance predicts short-horizon price pressure.",
+            market_friction=(
+                "Visible top-of-book bid/ask imbalance predicts short-horizon price pressure beca"
+                "use displayed liquidity reveals near-term order-flow intent before execution."
+            ),
             falsification_criterion=(
                 "Book imbalance must not predict the next-bar return after spread costs."
             ),
@@ -146,6 +199,15 @@ class CuratedMechanismCatalog(LiteratureSource):
 
     def fetch_records(self) -> list[LiteratureRecord]:
         return list(self._RECORDS)
+
+
+def _strict_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        # Reject floats/strings instead of silently truncating/coercing them.
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        raise ValueError(f"expected an integer, got {type(value).__name__}: {value!r}")
+    return value
 
 
 def _records_from_payload(payload: Any) -> list[LiteratureRecord]:
@@ -176,7 +238,7 @@ def _records_from_payload(payload: Any) -> list[LiteratureRecord]:
         holding = item.get("expected_holding_bars", [12, 36])
         if not isinstance(holding, (list, tuple)) or len(holding) != 2:
             raise ValueError(f"Literature record {index} has invalid expected_holding_bars.")
-        lower, upper = int(holding[0]), int(holding[1])
+        lower, upper = _strict_int(holding[0]), _strict_int(holding[1])
         if lower < 1 or upper < lower:
             raise ValueError(f"Literature record {index} has invalid holding bounds.")
         cadence = str(item.get("target_cadence", "1m"))
@@ -188,7 +250,7 @@ def _records_from_payload(payload: Any) -> list[LiteratureRecord]:
         features = tuple(str(feature).strip() for feature in raw_features if str(feature).strip())
         if not features:
             raise ValueError(f"Literature record {index} has empty required_features.")
-        variant_count = int(item.get("planned_variant_count_m", 1))
+        variant_count = _strict_int(item.get("planned_variant_count_m", 1))
         if variant_count < 1:
             raise ValueError(f"Literature record {index} has invalid planned_variant_count_m.")
         records.append(

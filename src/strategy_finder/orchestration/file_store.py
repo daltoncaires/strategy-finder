@@ -4,8 +4,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID as _UUID
 
 import polars as pl
+
+
+def _validate_campaign_id(campaign_id: str) -> str:
+    # Campaign ids become cache filenames: accept UUIDs only, never raw
+    # caller strings that could traverse out of the cache directory.
+    try:
+        return str(_UUID(str(campaign_id)))
+    except (ValueError, AttributeError) as exc:
+        raise ValueError(f"Invalid campaign_id (expected UUID): {campaign_id!r}") from exc
 
 
 class FileManifestStore:
@@ -23,14 +33,12 @@ class FileManifestStore:
         self._start = start_utc
         self._end = end_utc
 
-    async def load_campaign_manifest_yaml(
-        self, campaign_id: str
-    ) -> tuple[str, datetime, datetime]:
+    async def load_campaign_manifest_yaml(self, campaign_id: str) -> tuple[str, datetime, datetime]:
         return self._manifest_path.read_text(encoding="utf-8"), self._start, self._end
 
     async def save_compiled_panel_cache(self, campaign_id: str, lf: pl.LazyFrame) -> str:
         self._cache_dir.mkdir(parents=True, exist_ok=True)
-        out = self._cache_dir / f"{campaign_id}_compiled.parquet"
+        out = self._cache_dir / f"{_validate_campaign_id(campaign_id)}_compiled.parquet"
         lf.sink_parquet(out)
         return str(out)
 
@@ -54,7 +62,7 @@ class CachePanelLoader:
         self._cache_dir = cache_dir
 
     def load_aligned_panel(self, campaign_id: str, variant_index: int) -> pl.LazyFrame:
-        path = self._cache_dir / f"{campaign_id}_compiled.parquet"
+        path = self._cache_dir / f"{_validate_campaign_id(campaign_id)}_compiled.parquet"
         if not path.exists():
             raise FileNotFoundError(f"Compiled panel cache not found: {path}")
         return pl.scan_parquet(path)

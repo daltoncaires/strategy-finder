@@ -7,6 +7,7 @@ interest, index price and (optional) liquidation archives.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +47,10 @@ class DuckDBParquetLakehouse:
         threads: int = 4,
         preserve_insertion_order: bool = False,
     ) -> None:
+        if not re.fullmatch(
+            r"\d+(\.\d+)?\s?(KB|MB|GB|TB)", str(memory_limit).strip(), re.IGNORECASE
+        ):
+            raise ValueError(f"Invalid DuckDB memory_limit: {memory_limit!r} (expected e.g. '4GB')")
         self._root = lakehouse_root.resolve()
         self._base = self._root / "curated_pit" / "exchange=binance_usdm"
         self._memory_limit = memory_limit
@@ -85,6 +90,7 @@ class DuckDBParquetLakehouse:
             , listings AS (
                 SELECT symbol, MAX(onboard_date_us) AS onboard_us
                 FROM read_parquet($exchange_info, hive_partitioning = true, union_by_name = true)
+                WHERE ingested_at_us <= $as_of_us
                 GROUP BY symbol
             )
             """
@@ -126,7 +132,7 @@ class DuckDBParquetLakehouse:
           AND a.adv_30d_usdt >= $min_adv
           AND b.med_spread_bps <= $max_spread
           AND b.med_depth_10bps >= $min_depth
-        ORDER BY a.adv_30d_usdt DESC
+        ORDER BY a.adv_30d_usdt DESC, a.symbol ASC
         LIMIT $max_assets
         """
         params: dict[str, object] = {
@@ -175,14 +181,16 @@ class DuckDBParquetLakehouse:
             "COALESCE(i.index_high, m.mark_high) AS index_high, "
             "COALESCE(i.index_low, m.mark_low) AS index_low"
             if has_index
-            else "m.mark_price AS index_price, m.mark_high AS index_high, "
-            "m.mark_low AS index_low"
+            else "m.mark_price AS index_price, m.mark_high AS index_high, m.mark_low AS index_low"
         )
         index_join = (
             "ASOF LEFT JOIN idx i "
             "ON k.symbol = i.symbol AND i.available_at_us <= k.decision_time_us"
             if has_index
             else ""
+        )
+        index_avail = (
+            ",\n                COALESCE(i.available_at_us, k.kline_avail_us)" if has_index else ""
         )
         oi_cte = (
             """oi AS (
@@ -207,9 +215,15 @@ class DuckDBParquetLakehouse:
             , liquidations AS (
                 SELECT symbol,
                        ((timestamp_us // $bar_us) * $bar_us + $bar_us) AS bar_close_us,
-                       SUM(CASE WHEN upper(side) = 'BUY' THEN notional_usdt ELSE 0.0 END)
+                       SUM(CASE WHEN upper(side) = 'BUY'
+                               AND available_at_us <= ((timestamp_us // $bar_us) * $bar_us
+                                   + $bar_us + $offset_us)
+                               THEN notional_usdt ELSE 0.0 END)
                            AS liquidation_buy_usdt,
-                       SUM(CASE WHEN upper(side) = 'SELL' THEN notional_usdt ELSE 0.0 END)
+                       SUM(CASE WHEN upper(side) = 'SELL'
+                               AND available_at_us <= ((timestamp_us // $bar_us) * $bar_us
+                                   + $bar_us + $offset_us)
+                               THEN notional_usdt ELSE 0.0 END)
                            AS liquidation_sell_usdt
                 FROM read_parquet($liquidations, hive_partitioning = true, union_by_name = true)
                 WHERE timestamp_us BETWEEN ($start_us - $bar_us) AND $end_us
@@ -263,7 +277,7 @@ class DuckDBParquetLakehouse:
                 COALESCE(m.available_at_us, k.kline_avail_us),
                 COALESCE(b.available_at_us, k.kline_avail_us),
                 COALESCE(f.available_at_us, k.kline_avail_us),
-                COALESCE(o.available_at_us, k.kline_avail_us)
+                COALESCE(o.available_at_us, k.kline_avail_us){index_avail}
             ) AS available_at_us,
             k.symbol,
             k.open, k.high, k.low, k.close, k.volume, k.quote_volume,
@@ -276,8 +290,14 @@ class DuckDBParquetLakehouse:
             COALESCE(b.depth_10bps_usdt, 100000.0) AS depth_10bps_usdt,
             COALESCE(f.last_funding_rate, 0.0) AS last_funding_rate,
             (
+                -- Settle at the FIRST bar where the funding row is visible
+                -- (available_at_us <= decision_time_us): funding available
+                -- 100ms after the cut with decision_offset_ms < 100 would
+                -- otherwise miss its own bar and every later bar (strict
+                -- interval), silently never charging 8h funding.
                 f.funding_timestamp_us <= k.timestamp_us
-                AND f.funding_timestamp_us > (k.timestamp_us - $bar_us)
+                AND f.available_at_us <= k.decision_time_us
+                AND f.available_at_us > (k.decision_time_us - $bar_us)
             ) AS is_funding_cut,
             o.open_interest_usdt,
             {liq_select}

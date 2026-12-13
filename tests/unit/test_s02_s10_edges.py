@@ -75,8 +75,14 @@ def test_structural_similarity_matches_family_cadence_and_features() -> None:
         "feature_signature": ["index_price"],
     }
 
+    # docs/11: family .35 + cadence .15 + Jaccard .30 (no holding midpoint -> 0).
     assert EvoIScorer.structural_similarity(blueprint, same) == pytest.approx(0.80)
-    assert EvoIScorer.structural_similarity(blueprint, different) == pytest.approx(0.0)
+    # Different family/features: only partial cadence credit (0.3 * 0.15).
+    assert EvoIScorer.structural_similarity(blueprint, different) == pytest.approx(0.045)
+    # Same code is skipped entirely (docs/11 stationarity rule).
+    assert EvoIScorer.structural_similarity(
+        blueprint, {**same, "code": "FUNDING_IMBALANCE_5M"}
+    ) == pytest.approx(0.0)
 
 
 def test_execute_ranks_and_returns_top_hypothesis() -> None:
@@ -166,7 +172,41 @@ class _Signer:
 
 class _Builder:
     async def build_manifest_yaml(self, ctx: CampaignContext) -> str:
-        return "metadata:\n  artifact_id: art_s02_s10\n"
+        import yaml as _yaml
+
+        from strategy_finder.adapters.duckdb_parquet_store import UniverseFilterSpec
+
+        doc = {
+            "schema_version": "strategy_manifest.v1",
+            "base_cadence": "5m",
+            "universe_filter": UniverseFilterSpec(1e8, 2.0, 1e5, 180, 10).__dict__,
+            "feature_dag": {
+                "warmup_bars": 5,
+                "nodes": [
+                    {"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"], "params": {"lag": 1}}
+                ],
+            },
+            "signal_and_sizing": {
+                "entry_long_expr": "ret_1b > 0.0",
+                "entry_short_expr": "ret_1b < 0.0",
+                "exit_long_expr": "ret_1b <= 0.0",
+                "exit_short_expr": "ret_1b >= 0.0",
+                "sizing": {"method": "EQUAL_WEIGHT"},
+            },
+            "parity_verification": {
+                "test_cases": [
+                    {
+                        "timestamp_utc": "2026-10-15T08:00:00Z",
+                        "symbol": "BTCUSDT",
+                        "expected_nodes": {"ret_1b": 0.0},
+                        "expected_signal": "FLAT",
+                        "expected_target_weight": 0.0,
+                    }
+                ]
+            },
+            "metadata": {"artifact_id": "art_s02_s10"},
+        }
+        return _yaml.safe_dump(doc)
 
 
 def _ctx() -> CampaignContext:
@@ -193,9 +233,7 @@ def test_stage10_stage_name_and_missing_ports() -> None:
 def test_stage10_rejects_unverifiable_signature() -> None:
     import asyncio
 
-    stage = Stage10DecisionKnowledge(
-        manifest_builder=_Builder(), signer=_Signer(verify=False)
-    )
+    stage = Stage10DecisionKnowledge(manifest_builder=_Builder(), signer=_Signer(verify=False))
 
     with pytest.raises(PermissionError, match="could not be verified"):
         asyncio.run(stage.execute(_ctx()))
@@ -215,15 +253,14 @@ def test_stage10_admits_signed_manifest() -> None:
 def test_stage10_artifact_id_handles_malformed_yaml() -> None:
     ctx = SimpleNamespace(campaign_id=UUID(int=9))
 
-    assert Stage10DecisionKnowledge._artifact_id("metadata: [broken", ctx).startswith("art_")
-    assert Stage10DecisionKnowledge._artifact_id("- 1\n- 2\n", ctx).startswith("art_")
+    with pytest.raises(ValueError, match="malformed"):
+        Stage10DecisionKnowledge._artifact_id("metadata: [broken", ctx)
+    with pytest.raises(ValueError, match="malformed"):
+        Stage10DecisionKnowledge._artifact_id("- 1\n- 2\n", ctx)
 
 
-def test_stage10_admit_rejects_invalid_signature() -> None:
+def test_stage10_has_no_bool_admit_bypass() -> None:
+    # The legacy admit(manifest_sha256, compiler_signature_valid: bool) hatch
+    # was removed: admission requires the real signer path in execute().
     stage = Stage10DecisionKnowledge()
-
-    with pytest.raises(PermissionError, match="cannot admit"):
-        stage.admit("a" * 64, compiler_signature_valid=False)
-
-    outcome = stage.admit("a" * 64, compiler_signature_valid=True)
-    assert outcome.next_state == CampaignState.ADMITTED_SHADOW
+    assert not hasattr(stage, "admit")

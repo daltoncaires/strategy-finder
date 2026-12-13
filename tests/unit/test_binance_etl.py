@@ -110,9 +110,7 @@ async def test_klines_normalization_uses_close_time(tmp_path: Path) -> None:
 
 
 async def test_mark_price_klines_use_mark_columns(tmp_path: Path) -> None:
-    record = await _etl(tmp_path).ingest_monthly_klines(
-        SYMBOL, YEAR, MONTH, is_mark_price=True
-    )
+    record = await _etl(tmp_path).ingest_monthly_klines(SYMBOL, YEAR, MONTH, is_mark_price=True)
     frame = pl.read_parquet(record.parquet_path)
     assert "mark_price" in frame.columns
     assert "close" not in frame.columns
@@ -164,9 +162,7 @@ async def test_zip_without_csv_raises(tmp_path: Path) -> None:
     def bad_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=_zip_csv("readme.txt", "no data"))
 
-    etl = BinanceUsdmVisionETL(
-        tmp_path, http_transport=httpx.MockTransport(bad_handler)
-    )
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=httpx.MockTransport(bad_handler))
     with pytest.raises(RuntimeError, match="has no CSV"):
         await etl.ingest_monthly_klines(SYMBOL, YEAR, MONTH)
 
@@ -175,9 +171,7 @@ async def test_http_error_propagates(tmp_path: Path) -> None:
     def error_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(503)
 
-    etl = BinanceUsdmVisionETL(
-        tmp_path, http_transport=httpx.MockTransport(error_handler)
-    )
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=httpx.MockTransport(error_handler))
     with pytest.raises(httpx.HTTPStatusError):
         await etl.ingest_monthly_funding(SYMBOL, YEAR, MONTH)
 
@@ -199,9 +193,7 @@ async def test_ingest_month_skips_optional_datasets_absent_from_vision(
 ) -> None:
     # Binance Vision never publishes monthly ``metrics``; index and funding can
     # also be absent for some symbol-months. Those 404s must not abort the month.
-    transport = httpx.MockTransport(
-        _missing_handler("metrics", "indexPriceKlines", "fundingRate")
-    )
+    transport = httpx.MockTransport(_missing_handler("metrics", "indexPriceKlines", "fundingRate"))
     etl = BinanceUsdmVisionETL(tmp_path, http_transport=transport)
 
     records = await etl.ingest_month(SYMBOL, YEAR, MONTH)
@@ -247,9 +239,7 @@ class _StubLiquidationSource:
         self._frame = frame
         self.calls: list[tuple[str, int, int]] = []
 
-    def load_liquidations(
-        self, symbol: str, year: int, month: int
-    ) -> pl.DataFrame | None:
+    def load_liquidations(self, symbol: str, year: int, month: int) -> pl.DataFrame | None:
         self.calls.append((symbol, year, month))
         return self._frame
 
@@ -298,9 +288,7 @@ async def test_ingest_month_appends_liquidations_partition(tmp_path: Path) -> No
             }
         )
     )
-    records = await _etl(tmp_path, liquidation_source=source).ingest_month(
-        SYMBOL, YEAR, MONTH
-    )
+    records = await _etl(tmp_path, liquidation_source=source).ingest_month(SYMBOL, YEAR, MONTH)
     assert records[-1].dataset == "liquidations"
 
 
@@ -324,9 +312,7 @@ def _exchange_info_handler(request: httpx.Request) -> httpx.Response:
 
 
 async def test_ingest_exchange_info_writes_snapshot(tmp_path: Path) -> None:
-    etl = BinanceUsdmVisionETL(
-        tmp_path, http_transport=httpx.MockTransport(_exchange_info_handler)
-    )
+    etl = BinanceUsdmVisionETL(tmp_path, http_transport=httpx.MockTransport(_exchange_info_handler))
     summary = await etl.ingest_exchange_info(as_of=date(2026, 12, 8))
 
     assert summary["row_count"] == 1

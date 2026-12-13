@@ -80,23 +80,26 @@ class BrazilianFxRatesETL:
                     "year": pl.Int32,
                 }
             )
-        frame = pl.DataFrame(records).with_columns(
-            pl.col("dataHoraCotacao")
-            .str.to_datetime("%Y-%m-%d %H:%M:%S%.f", strict=False)
-            .dt.replace_time_zone("America/Sao_Paulo", ambiguous="earliest", non_existent="null")
-            .dt.convert_time_zone("UTC")
-            .dt.epoch("us")
-            .alias("timestamp_us"),
-            pl.col("cotacaoCompra").cast(pl.Float64).alias("ptax_bid"),
-            pl.col("cotacaoVenda").cast(pl.Float64).alias("ptax_ask"),
-        ).drop_nulls("timestamp_us")
+        frame = (
+            pl.DataFrame(records)
+            .with_columns(
+                pl.col("dataHoraCotacao")
+                .str.to_datetime("%Y-%m-%d %H:%M:%S%.f", strict=False)
+                .dt.replace_time_zone(
+                    "America/Sao_Paulo", ambiguous="earliest", non_existent="null"
+                )
+                .dt.convert_time_zone("UTC")
+                .dt.epoch("us")
+                .alias("timestamp_us"),
+                pl.col("cotacaoCompra").cast(pl.Float64).alias("ptax_bid"),
+                pl.col("cotacaoVenda").cast(pl.Float64).alias("ptax_ask"),
+            )
+            .drop_nulls("timestamp_us")
+        )
         return (
             frame.with_columns(
                 (pl.col("timestamp_us") + 300_000_000).alias("available_at_us"),
-                pl.col("timestamp_us")
-                .cast(pl.Datetime("us", "UTC"))
-                .dt.year()
-                .alias("year"),
+                pl.col("timestamp_us").cast(pl.Datetime("us", "UTC")).dt.year().alias("year"),
             )
             .select(
                 "timestamp_us",
@@ -188,18 +191,33 @@ def load_macro_snapshot(
         1,
         (tesouro["timestamp_us"][-1] - tesouro["timestamp_us"][0]) // 86_400_000_000,
     )
+    selic_frame = _read_partition(root, "SELIC_EFFECTIVE_BRL", start_date, end_date)
+    selic_source = (
+        selic_frame
+        if selic_frame is not None and "selic_effective_daily_pct" in selic_frame.columns
+        else tesouro
+    )
     selic_effective = float(
-        (1.0 + tesouro["selic_effective_daily_pct"] / 100.0).product() - 1.0
+        (1.0 + selic_source["selic_effective_daily_pct"] / 100.0).product() - 1.0
     )
     snapshot: dict[str, Any] = {
         "usd_brl_entry_ask": float(ptax["ptax_ask"][0]),
         "usd_brl_exit_bid": float(ptax["ptax_bid"][-1]),
-        "tesouro_selic_net_brl_return": float(
-            tesouro["tesouro_selic_net_brl_cum_return"][-1]
-        ),
+        "tesouro_selic_net_brl_return": float(tesouro["tesouro_selic_net_brl_cum_return"][-1]),
         "selic_effective_return": selic_effective,
         "horizon_years": float(horizon_days) / 365.25,
     }
     if sofr is not None:
-        snapshot["sofr_return"] = float(sofr["sofr_rate"][-1]) / 100.0
+        # Period return (docs/03 covered-parity ratio), NOT the last annualised
+        # rate: compound each daily SOFR observation (ACT/365) over the gaps
+        # between observations in the window.
+        factor = 1.0
+        prev_ts: int | None = None
+        for ts_us, rate_pct in zip(
+            sofr["timestamp_us"].to_list(), sofr["sofr_rate"].to_list(), strict=True
+        ):
+            gap_days = 1.0 if prev_ts is None else max(1.0, (ts_us - prev_ts) / 86_400_000_000)
+            factor *= (1.0 + float(rate_pct) / 100.0) ** (gap_days / 365.0)
+            prev_ts = int(ts_us)
+        snapshot["sofr_return"] = factor - 1.0
     return snapshot

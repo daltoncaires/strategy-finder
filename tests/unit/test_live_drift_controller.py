@@ -93,8 +93,8 @@ class FakeBotEngine:
 
     def evaluate_golden_case(
         self, spec: CompiledManifestSpec, timestamp_utc: datetime, symbol: str
-    ) -> tuple[dict[str, float], float]:
-        return {"ret_1b": 0.012500 + self._drift}, 0.120000
+    ) -> tuple[dict[str, float], float, str]:
+        return {"ret_1b": 0.012500 + self._drift}, 0.120000, "LONG"
 
     async def flatten_all_positions_reduce_only(self, artifact_id: str) -> list[str]:
         self.flattened_artifacts.append(artifact_id)
@@ -128,8 +128,7 @@ def ssh_test_signer(tmp_path: Path) -> SshManifestSigner:
     pub_key = (tmp_path / "id_ed25519_test.pub").read_text(encoding="utf-8").strip()
     allowed = tmp_path / "allowed_signers"
     allowed.write_text(
-        f"strategy-finder-compiler@local {pub_key}\n"
-        f"dalton@operator {pub_key}\n",
+        f"strategy-finder-compiler@local {pub_key}\ndalton@operator {pub_key}\n",
         encoding="utf-8",
     )
     return SshManifestSigner(private_key_path=priv_key, allowed_signers_file=allowed)

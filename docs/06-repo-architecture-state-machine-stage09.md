@@ -172,13 +172,21 @@ TERMINAL_STATES: frozenset[CampaignState] = frozenset({
 
 
 # Grafo estrito de transições válidas (Fail-Closed)
+# Espelha exatamente ALLOWED_TRANSITIONS em domain/state_machine.py.
+# INCONCLUSIVE_POWER_DEFICIT é alcançável a partir de qualquer estado não-terminal
+# (inclusive 09_ECONOMICALLY_QUALIFIED) porque o runner pode esgotar o orçamento
+# de cómputo em qualquer gate; REJECTED_FEASIBILITY também é emitido pelo Stage 02
+# a partir de 01_INTELLIGENCE_DRAFT (executor dobrado dentro do Stage 01).
 ALLOWED_TRANSITIONS: dict[CampaignState, frozenset[CampaignState]] = {
     CampaignState.INTELLIGENCE_DRAFT: frozenset({
         CampaignState.HYPOTHESIS_FORMULATED,
+        CampaignState.REJECTED_FEASIBILITY,
+        CampaignState.INCONCLUSIVE_POWER_DEFICIT,
     }),
     CampaignState.HYPOTHESIS_FORMULATED: frozenset({
         CampaignState.FEASIBILITY_PASSED,
         CampaignState.REJECTED_FEASIBILITY,
+        CampaignState.INCONCLUSIVE_POWER_DEFICIT,
     }),
     CampaignState.FEASIBILITY_PASSED: frozenset({
         CampaignState.CAMPAIGN_DESIGNED,
@@ -187,14 +195,17 @@ ALLOWED_TRANSITIONS: dict[CampaignState, frozenset[CampaignState]] = {
     CampaignState.CAMPAIGN_DESIGNED: frozenset({
         CampaignState.PIT_DATA_LOCKED,
         CampaignState.REJECTED_DATA_INADMISSIBLE,
+        CampaignState.INCONCLUSIVE_POWER_DEFICIT,
     }),
     CampaignState.PIT_DATA_LOCKED: frozenset({
         CampaignState.COMPILED_DAG,
         CampaignState.REJECTED_DATA_INADMISSIBLE,
+        CampaignState.INCONCLUSIVE_POWER_DEFICIT,
     }),
     CampaignState.COMPILED_DAG: frozenset({
         CampaignState.SIMULATION_COMPLETED,
         CampaignState.REJECTED_INSOLVENCY,
+        CampaignState.INCONCLUSIVE_POWER_DEFICIT,
     }),
     CampaignState.SIMULATION_COMPLETED: frozenset({
         CampaignState.STATISTICALLY_VALIDATED,
@@ -204,9 +215,11 @@ ALLOWED_TRANSITIONS: dict[CampaignState, frozenset[CampaignState]] = {
     CampaignState.STATISTICALLY_VALIDATED: frozenset({
         CampaignState.ECONOMICALLY_QUALIFIED,
         CampaignState.REJECTED_ECONOMIC_HURDLE,
+        CampaignState.INCONCLUSIVE_POWER_DEFICIT,
     }),
     CampaignState.ECONOMICALLY_QUALIFIED: frozenset({
         CampaignState.ADMITTED_SHADOW,
+        CampaignState.INCONCLUSIVE_POWER_DEFICIT,
     }),
     CampaignState.ADMITTED_SHADOW: frozenset({
         CampaignState.ADMITTED_PRODUCTION,
@@ -218,7 +231,7 @@ ALLOWED_TRANSITIONS: dict[CampaignState, frozenset[CampaignState]] = {
 }
 
 
-class IllegalStateTransitionError(RuntimeError):
+class IllegalStateTransitionError(ValueError):
     """Violação de invariante na máquina de estados científica."""
 
 
@@ -229,7 +242,7 @@ class CampaignContext:
     current_state: CampaignState
     last_evidence_hash: str
     initial_capital_brl: float
-    allocated_compute_budget_sec: int
+    allocated_compute_budget_sec: float
     consumed_compute_sec: float
 
 
@@ -249,9 +262,12 @@ class StageOutcome:
                 "evidence_payload": self.evidence_payload,
             },
             sort_keys=True,
-            default=str,
+            separators=(",", ":"),
+            ensure_ascii=True,
         ).encode("utf-8")
         object.__setattr__(self, "evidence_hash", hashlib.sha256(canonical).hexdigest())
+        # NOTA: sem default=str de propósito — payloads não-serializáveis
+        # (ex.: UUID) falham ruidosamente na origem em vez de hash silencioso.
 
 
 def validate_transition(current: CampaignState, target: CampaignState) -> None:
@@ -308,7 +324,7 @@ class GovernanceRepository(Protocol):
 
     async def load_campaign(self, campaign_id: UUID) -> CampaignContext: ...
 
-    async def commit_transition(
+    async def commit_stage(  # wrapper compat: commit_transition
         self,
         campaign_id: UUID,
         from_state: CampaignState,
@@ -316,7 +332,7 @@ class GovernanceRepository(Protocol):
         actor: str,
     ) -> CampaignContext: ...
 
-    async def update_evoi_priors(
+    async def update_evoi_from_campaign(  # + update_evoi_priors(family, taxonomy, elapsed, realized)
         self,
         campaign_id: UUID,
         terminal_state: CampaignState,
@@ -535,7 +551,7 @@ uv run alembic upgrade head
 uv run pytest tests/integration/test_spike_and_recovery_pipeline.py -v
 
 # 4. Iniciar ciclo autônomo priorizado por EVOI
-uv run strategy-finder run-loop --max-concurrent-campaigns 2
+uv run strategy-finder run-queue --config examples/campaign.example.yaml --until-empty
 
 ```
 

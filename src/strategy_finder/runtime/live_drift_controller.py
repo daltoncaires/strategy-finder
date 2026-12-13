@@ -99,7 +99,7 @@ class BotRuntimeEnginePort(Protocol):
         spec: CompiledManifestSpec,
         timestamp_utc: datetime,
         symbol: str,
-    ) -> tuple[dict[str, float], float]: ...
+    ) -> tuple[dict[str, float], float, str]: ...
 
     async def flatten_all_positions_reduce_only(self, artifact_id: str) -> list[str]: ...
 
@@ -189,30 +189,39 @@ class LiveArtifactGuardController:
         else:
             raise ValueError(f"Lifecycle state not executable by the bot: '{requested_state}'")
 
-        spec = CompiledManifestSpec.model_validate(raw_doc)
+        # Accept both the flattened spec and the signed StrategyManifest v1
+        # layout actually emitted by Stage 10 (docs/02).
+        spec = CompiledManifestSpec.from_manifest(raw_doc)
         self._run_parity_self_test(spec)
 
         risk_cfg = raw_doc["risk_and_killswitch"]
-        self._max_drawdown_limit = float(risk_cfg["hard_limits"]["max_strategy_drawdown_pct"])
+        new_max_dd = float(risk_cfg["hard_limits"]["max_strategy_drawdown_pct"])
 
+        new_slippage_mon: EwmaSlippageState | None = None
+        new_cusum: PageHinkleyCusumState | None = None
         for mon in risk_cfg["statistical_drift_monitors"]:
             if mon["metric"] == "SLIPPAGE_DELTA_BPS":
-                self._slippage_mon = EwmaSlippageState(
+                new_slippage_mon = EwmaSlippageState(
                     expected_mean_bps=float(mon["expected_mean"]),
                     halt_above_bps=float(mon["halt_above"]),
                     window_trades=int(mon["window_trades"]),
                 )
             elif mon["metric"] == "NET_TRADE_RETURN":
-                self._cusum = PageHinkleyCusumState(
+                new_cusum = PageHinkleyCusumState(
                     expected_mean=float(mon["expected_mean"]),
                     expected_std=float(mon["expected_std"]),
                     delta=float(mon["delta"]),
                     threshold_h=float(mon["threshold_h"]),
                 )
 
-        if self._cusum is None or self._slippage_mon is None:
+        if new_cusum is None or new_slippage_mon is None:
             raise ValueError("Incomplete manifest: CUSUM and SLIPPAGE monitors are mandatory.")
 
+        # Atomic arm: only mutate live state once every check has passed, so
+        # a failed re-arm cannot leave mixed old/new monitors behind.
+        self._max_drawdown_limit = new_max_dd
+        self._slippage_mon = new_slippage_mon
+        self._cusum = new_cusum
         self._active_spec = spec
         self._artifact_id = artifact_id
         self._peak_equity_usdt = initial_equity_usdt
@@ -226,18 +235,27 @@ class LiveArtifactGuardController:
 
     def _run_parity_self_test(self, spec: CompiledManifestSpec) -> None:
         tol = spec.parity_verification.tolerance_atol
+        if not spec.parity_verification.test_cases:
+            raise RuntimeError(
+                "Manifest has no golden parity cases; refusing to arm (fail-closed)."
+            )
         for tc in spec.parity_verification.test_cases:
-            calc_nodes, calc_weight = self._bot.evaluate_golden_case(
+            calc_nodes, calc_weight, calc_signal = self._bot.evaluate_golden_case(
                 spec, tc.timestamp_utc, tc.symbol
             )
             for node_id, expected in tc.expected_nodes.items():
                 actual = calc_nodes.get(node_id)
-                if actual is None or not np.isclose(actual, expected, atol=tol):
+                if actual is None or not np.isclose(actual, expected, atol=tol, rtol=0.0):
                     raise RuntimeError(
                         f"Live parity failure at node '{node_id}' ({tc.symbol}): "
                         f"expected={expected}, bot={actual}"
                     )
-            if not np.isclose(calc_weight, tc.expected_target_weight, atol=tol):
+            if calc_signal != tc.expected_signal:
+                raise RuntimeError(
+                    f"Live parity failure at signal ({tc.symbol}): "
+                    f"expected={tc.expected_signal}, bot={calc_signal}"
+                )
+            if not np.isclose(calc_weight, tc.expected_target_weight, atol=tol, rtol=0.0):
                 raise RuntimeError(
                     f"Live parity failure at target_weight ({tc.symbol}): "
                     f"expected={tc.expected_target_weight}, bot={calc_weight}"
@@ -287,9 +305,7 @@ class LiveArtifactGuardController:
                 reason_code="PAGE_HINKLEY_ALPHA_DECAY",
                 diagnostics={
                     "ph_statistic": round(ph_stat, 6),
-                    "threshold_limit": round(
-                        self._cusum.threshold_h * self._cusum.expected_std, 6
-                    ),
+                    "threshold_limit": round(self._cusum.threshold_h * self._cusum.expected_std, 6),
                     "observations": self._cusum.observations,
                 },
             )
@@ -313,24 +329,39 @@ class LiveArtifactGuardController:
         )
 
         closed_orders: list[str] = []
-        if previous_mode == BotExecutionMode.PRODUCTION:
-            closed_orders = await self._bot.flatten_all_positions_reduce_only(
-                self._artifact_id
+        flatten_error: str | None = None
+        try:
+            if previous_mode == BotExecutionMode.PRODUCTION:
+                closed_orders = await self._bot.flatten_all_positions_reduce_only(self._artifact_id)
+        except Exception as exc:  # noqa: BLE001 - lock must survive flatten failure
+            flatten_error = f"{type(exc).__name__}: {exc}"
+            logger.critical(
+                "flatten_failed_lock_still_written",
+                artifact_id=self._artifact_id,
+                error=flatten_error,
             )
-
-        lock_file = self._lock_dir / f"{self._artifact_id}.lock"
-        lock_payload = {
-            "artifact_id": self._artifact_id,
-            "halted_at_utc": datetime.now(UTC).isoformat(),
-            "previous_mode": previous_mode.value,
-            "reason_code": reason_code,
-            "diagnostics": diagnostics,
-            "closed_orders": closed_orders,
-        }
-        lock_file.write_text(json.dumps(lock_payload, indent=2), encoding="utf-8")
-
-        await self._gov.report_artifact_halted(
-            artifact_id=self._artifact_id,
-            reason_code=reason_code,
-            diagnostics=lock_payload,
-        )
+        finally:
+            # The .lock file is the durable halt record: write it (and the
+            # governance report) even when flattening raised, otherwise a
+            # restart would re-arm a halted artifact (docs/14 §kill-switch).
+            lock_file = self._lock_dir / f"{self._artifact_id}.lock"
+            lock_payload = {
+                "artifact_id": self._artifact_id,
+                "halted_at_utc": datetime.now(UTC).isoformat(),
+                "previous_mode": previous_mode.value,
+                "reason_code": reason_code,
+                "diagnostics": diagnostics,
+                "closed_orders": closed_orders,
+                "flatten_error": flatten_error,
+            }
+            lock_file.write_text(json.dumps(lock_payload, indent=2), encoding="utf-8")
+            await self._gov.report_artifact_halted(
+                artifact_id=self._artifact_id,
+                reason_code=reason_code,
+                diagnostics=lock_payload,
+            )
+        if flatten_error is not None:
+            raise RuntimeError(
+                f"Flatten failed for artifact '{self._artifact_id}': {flatten_error} "
+                "(lock + governance report written)"
+            )

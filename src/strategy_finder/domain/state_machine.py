@@ -53,7 +53,11 @@ TERMINAL_STATES: frozenset[CampaignState] = frozenset(
 
 ALLOWED_TRANSITIONS: dict[CampaignState, frozenset[CampaignState]] = {
     CampaignState.INTELLIGENCE_DRAFT: frozenset(
-        {CampaignState.HYPOTHESIS_FORMULATED, CampaignState.INCONCLUSIVE_POWER_DEFICIT}
+        {
+            CampaignState.HYPOTHESIS_FORMULATED,
+            CampaignState.REJECTED_FEASIBILITY,
+            CampaignState.INCONCLUSIVE_POWER_DEFICIT,
+        }
     ),
     CampaignState.HYPOTHESIS_FORMULATED: frozenset(
         {
@@ -73,7 +77,11 @@ ALLOWED_TRANSITIONS: dict[CampaignState, frozenset[CampaignState]] = {
         }
     ),
     CampaignState.PIT_DATA_LOCKED: frozenset(
-        {CampaignState.COMPILED_DAG, CampaignState.INCONCLUSIVE_POWER_DEFICIT}
+        {
+            CampaignState.COMPILED_DAG,
+            CampaignState.REJECTED_DATA_INADMISSIBLE,
+            CampaignState.INCONCLUSIVE_POWER_DEFICIT,
+        }
     ),
     CampaignState.COMPILED_DAG: frozenset(
         {
@@ -96,7 +104,9 @@ ALLOWED_TRANSITIONS: dict[CampaignState, frozenset[CampaignState]] = {
             CampaignState.INCONCLUSIVE_POWER_DEFICIT,
         }
     ),
-    CampaignState.ECONOMICALLY_QUALIFIED: frozenset({CampaignState.ADMITTED_SHADOW}),
+    CampaignState.ECONOMICALLY_QUALIFIED: frozenset(
+        {CampaignState.ADMITTED_SHADOW, CampaignState.INCONCLUSIVE_POWER_DEFICIT}
+    ),
     CampaignState.ADMITTED_SHADOW: frozenset(
         {CampaignState.ADMITTED_PRODUCTION, CampaignState.RETIRED_DRIFT_HALTED}
     ),
@@ -130,7 +140,7 @@ class CampaignContext:
     current_state: CampaignState
     last_evidence_hash: str
     initial_capital_brl: float
-    allocated_compute_budget_sec: int
+    allocated_compute_budget_sec: float
     consumed_compute_sec: float
 
 

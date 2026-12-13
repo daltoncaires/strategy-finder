@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -33,7 +33,11 @@ from strategy_finder.stages.s04_campaign_designer import Stage04CampaignDesigner
 from strategy_finder.stages.s05_pit_data import Stage05PitDataLock
 from strategy_finder.stages.s06_declarative_compiler import Stage06DeclarativeCompiler
 from strategy_finder.stages.s07_research_engine import Stage07UniversalResearchEngine
-from strategy_finder.stages.s08_scientific_validation import Stage08ScientificValidation
+from strategy_finder.stages.s08_scientific_validation import (
+    Stage08Config,
+    Stage08ScientificValidation,
+    annualization_factor_for,
+)
 from strategy_finder.stages.s09_economic_qualification import (
     BRLAccountingInputs,
     Stage09EconomicQualification,
@@ -47,6 +51,9 @@ class ReturnsBundle:
 
     matrix: np.ndarray
     best_variant_idx: int
+    #: Campaign the matrix was loaded for; Stage 09 refuses a bundle bound to
+    #: a different campaign (guards against stale cross-campaign reuse).
+    campaign_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,10 +96,14 @@ class PipelineDependencies:
     stage08_variant_returns: np.ndarray | None = None
     stage08_best_variant_idx: int = 0
     stage08_historical_trials: int = 0
+    #: Optional DB-backed historical-trial count (docs/04 §A): called with the
+    #: campaign id, must exclude that campaign itself.  Used only when the
+    #: static ``stage08_historical_trials`` override is 0.
+    stage08_historical_trials_provider: Callable[[CampaignContext], int] | None = None
     stage08_perturbed_oos_sharpe: float | None = None
-    stage08_returns_provider: (
-        Callable[[CampaignContext], np.ndarray | ReturnsBundle] | None
-    ) = None
+    stage08_embargo_bars: int | None = None
+    target_cadence: str | None = None
+    stage08_returns_provider: Callable[[CampaignContext], np.ndarray | ReturnsBundle] | None = None
     stage08_last_bundle: ReturnsBundle | None = None
     derive_econ_from_sim: bool = True
     macro_overrides: dict[str, float] | None = None
@@ -103,23 +114,22 @@ def _brief_to_blueprint(brief: IntelligenceBrief) -> CandidateHypothesisBlueprin
     family = brief.mechanism_family
     rationale = brief.market_friction.strip()
     if len(rationale) < 80:
-        rationale = (
-            f"{rationale} Mechanism family {family} at {brief.target_cadence} over "
-            f"{brief.expected_holding_bars[0]}-{brief.expected_holding_bars[1]} bars "
-            "provides a falsifiable economic friction for systematic capture."
+        raise ValueError(
+            "Stage 01 brief market_friction must be >= 80 chars to form a Stage 02 "
+            f"blueprint (got {len(rationale)}); refusing to fabricate rationale text"
         )
     criterion = brief.falsification_criterion.strip()
     if len(criterion) < 30:
-        criterion = (
-            f"{criterion} The edge must not survive out-of-sample after fees, funding "
-            "and slippage."
-        ).strip()
+        raise ValueError(
+            "Stage 01 brief falsification_criterion must be >= 30 chars to form a "
+            f"Stage 02 blueprint (got {len(criterion)}); refusing to fabricate text"
+        )
     return CandidateHypothesisBlueprint(
         code=f"{family}_{brief.target_cadence}".upper(),
         mechanism_family=MechanismFamily(family),
         economic_rationale=rationale,
         falsification_criterion=criterion,
-        target_cadence=brief.target_cadence,
+        target_cadence=cast(Literal["1m", "5m", "15m", "1h", "4h"], brief.target_cadence),
         expected_holding_bars_min=brief.expected_holding_bars[0],
         expected_holding_bars_max=brief.expected_holding_bars[1],
         planned_variant_count_m=brief.planned_variant_count_m,
@@ -170,7 +180,7 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
 
         return _checked()
 
-    def _run_stage08(ctx: CampaignContext) -> StageOutcome:
+    def _run_stage08(ctx: CampaignContext) -> StageOutcome | Awaitable[StageOutcome]:
         if deps.stage08_returns_provider is not None:
             result = deps.stage08_returns_provider(ctx)
         elif deps.stage08_variant_returns is not None:
@@ -189,22 +199,105 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
         evidence_pos = getattr(deps.engine, "last_best_variant_position", None)
         if evidence_pos is not None and 0 <= evidence_pos < matrix.shape[1]:
             best_idx = evidence_pos
-        return deps.stage08_validator.evaluate(
-            matrix,
-            best_variant_idx=best_idx,
-            historical_independent_trials=deps.stage08_historical_trials,
-            perturbed_oos_sharpe=deps.stage08_perturbed_oos_sharpe,
-        )
 
-    def _run_stage09(_ctx: CampaignContext) -> StageOutcome:
+        perturbed = deps.stage08_perturbed_oos_sharpe
+        if perturbed is None:
+            # Gate 8.4 evidence is produced by replaying the winner in
+            # Stage 07 (+1-bar delay, 1.5x costs); never default to a pass.
+            replay = getattr(deps.engine, "perturbed_winner_sharpe", None)
+            if replay is not None:
+                variants = getattr(deps.engine, "_variants", None)
+                variant_index = (
+                    variants[best_idx]
+                    if variants is not None and 0 <= best_idx < len(variants)
+                    else best_idx
+                )
+                perturbed = replay(
+                    ctx,
+                    variant_index,
+                    deps.stage08_validator.config.annualization_factor,
+                )
+
+        validator = deps.stage08_validator
+        if deps.stage08_embargo_bars is not None:
+            validator = Stage08ScientificValidation(
+                Stage08Config(
+                    **{**validator.config.__dict__, "embargo_bars": deps.stage08_embargo_bars}
+                )
+            )
+
+        def _finish(historical: int) -> StageOutcome:
+            return validator.evaluate(
+                matrix,
+                best_variant_idx=best_idx,
+                historical_independent_trials=historical,
+                perturbed_oos_sharpe=perturbed,
+            )
+
+        historical = deps.stage08_historical_trials
+        if historical == 0 and deps.stage08_historical_trials_provider is not None:
+            import inspect as _inspect
+
+            provided = deps.stage08_historical_trials_provider(ctx)
+            if _inspect.isawaitable(provided):
+
+                async def _later() -> StageOutcome:
+                    return _finish(int(await provided))
+
+                return _later()
+            historical = int(provided)
+        return _finish(historical)
+
+    def _run_stage09(ctx: CampaignContext) -> StageOutcome:
         inputs = deps.econ_inputs
         bundle = deps.stage08_last_bundle
+        if (
+            deps.derive_econ_from_sim
+            and bundle is None
+            and deps.stage08_returns_provider is not None
+        ):
+            # Resume directly at 08_STATISTICALLY_VALIDATED in a fresh process:
+            # reload this campaign's own Stage 07 returns instead of falling
+            # back to the static YAML placeholder returns.
+            result = deps.stage08_returns_provider(ctx)
+            if isinstance(result, ReturnsBundle):
+                bundle = result
+                deps.stage08_last_bundle = result
+            else:
+                bundle = ReturnsBundle(
+                    matrix=result,
+                    best_variant_idx=deps.stage08_best_variant_idx,
+                    campaign_id=str(ctx.campaign_id),
+                )
+                deps.stage08_last_bundle = bundle
+        if deps.derive_econ_from_sim and bundle is None:
+            raise RuntimeError(
+                "Stage 09 derive_econ_from_sim requires this campaign's Stage 07 "
+                "returns (run Stage 08 first or set derive_econ_from_sim=false "
+                "explicitly); refusing static placeholder returns."
+            )
+        if bundle is not None and bundle.campaign_id not in (None, str(ctx.campaign_id)):
+            raise RuntimeError(
+                f"Stage 09 returns bundle is bound to campaign {bundle.campaign_id}, "
+                f"not {ctx.campaign_id}; refusing cross-campaign reuse."
+            )
         if deps.derive_econ_from_sim and bundle is not None:
             series = _best_variant_from_bundle(bundle)
             equity = np.cumprod(1.0 + series)
             peak = np.maximum.accumulate(equity)
-            drawdown = float(np.max(1.0 - equity / np.maximum(peak, 1e-12)))
+            full_drawdown = (
+                float(np.max(1.0 - equity / np.maximum(peak, 1e-12))) if equity.size else 0.0
+            )
+            # Gate 09 gates on OOS drawdown (docs/03): use the final 40%
+            # holdout segment, never the in-sample full-series curve.
             total_return = float(equity[-1] - 1.0) if equity.size else 0.0
+            cut = int(0.6 * len(series))
+            oos_equity = equity[cut:] if equity.size > 10 else equity
+            if oos_equity.size:
+                oos_peak = np.maximum.accumulate(oos_equity)
+                drawdown = float(np.max(1.0 - oos_equity / np.maximum(oos_peak, 1e-12)))
+            else:
+                drawdown = full_drawdown
             overrides: dict[str, float] = {
                 "strategy_return_usdt": total_return,
                 "max_drawdown_oos": drawdown,
@@ -231,6 +324,11 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
                 allocated_compute_budget_sec=(
                     getattr(ctx, "allocated_compute_budget_sec", 0.0)
                     or deps.allocated_compute_budget_sec
+                ),
+                annualization_factor=(
+                    annualization_factor_for(deps.target_cadence)
+                    if deps.target_cadence is not None
+                    else 252.0
                 ),
             ),
         ),

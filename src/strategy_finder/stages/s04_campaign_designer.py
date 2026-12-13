@@ -23,8 +23,10 @@ def required_bars_for_power(
     ``n = ((z_{1-alpha} + z_{power}) / SR_bar)^2`` with
     ``SR_bar = SR_annual / sqrt(annualization_factor)``.
     """
-    if target_annual_sharpe <= 0.0:
+    if target_annual_sharpe <= 0.0 or not math.isfinite(target_annual_sharpe):
         raise ValueError("target_annual_sharpe must be > 0")
+    if not math.isfinite(annualization_factor) or annualization_factor <= 0.0:
+        raise ValueError("annualization_factor must be > 0")
     if not 0.0 < alpha < 1.0 or not 0.0 < power < 1.0:
         raise ValueError("alpha and power must lie in (0, 1)")
     z_alpha = float(norm.ppf(1.0 - alpha))
@@ -47,6 +49,12 @@ class Stage04CampaignDesigner:
         alpha: float = 0.05,
         power: float = 0.80,
     ) -> StageOutcome:
+        if planned_bars < 1:
+            raise ValueError("planned_bars must be >= 1")
+        if min_required_bars is not None and min_required_bars < 1:
+            raise ValueError("min_required_bars must be >= 1 when provided")
+        if not math.isfinite(allocated_compute_budget_sec) or allocated_compute_budget_sec <= 0.0:
+            raise ValueError("allocated_compute_budget_sec must be > 0")
         required = (
             min_required_bars
             if min_required_bars is not None

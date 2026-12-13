@@ -57,9 +57,7 @@ def test_stage01_catalog_discovers_canonical_families() -> None:
     assert {brief.family for brief in briefs} == set(MechanismFamily)
     assert all(brief.falsification_criterion for brief in briefs)
 
-    filtered = stage.discover(
-        exhausted_families={MechanismFamily.FUNDING_IMBALANCE}, limit=1
-    )
+    filtered = stage.discover(exhausted_families={MechanismFamily.FUNDING_IMBALANCE}, limit=1)
     assert filtered[0].family != MechanismFamily.FUNDING_IMBALANCE
 
 
@@ -94,7 +92,7 @@ def test_stage05_seals_and_verifies_merkle_root(tmp_path: Path) -> None:
     root = compute_merkle_root(files)
 
     outcome = Stage05PitDataLock().execute(
-        calibration_hash="calib",
+        calibration_hash="c" * 64,
         calibration_passed=True,
         dataset_paths=files,
     )
@@ -102,7 +100,7 @@ def test_stage05_seals_and_verifies_merkle_root(tmp_path: Path) -> None:
     assert outcome.evidence_payload["dataset_merkle_root"] == root
 
     mismatch = Stage05PitDataLock().execute(
-        calibration_hash="calib",
+        calibration_hash="c" * 64,
         calibration_passed=True,
         dataset_merkle_root="0" * 64,
         dataset_paths=files,
@@ -113,7 +111,7 @@ def test_stage05_seals_and_verifies_merkle_root(tmp_path: Path) -> None:
 
 def test_stage05_calibration_failure_uses_pit_taxonomy() -> None:
     outcome = Stage05PitDataLock().execute(
-        calibration_hash="calib",
+        calibration_hash="c" * 64,
         calibration_passed=False,
         dataset_merkle_root="a" * 64,
     )
@@ -139,4 +137,5 @@ def test_stage10_artifact_id_falls_back_to_campaign() -> None:
     ctx = SimpleNamespace(campaign_id=UUID(int=7))
     manifest = "metadata:\n  artifact_id: art_x\n"
     assert Stage10DecisionKnowledge._artifact_id(manifest, ctx) == "art_x"
-    assert Stage10DecisionKnowledge._artifact_id("{}", ctx).startswith("art_")
+    with pytest.raises(ValueError, match="artifact_id is required"):
+        Stage10DecisionKnowledge._artifact_id("{}", ctx)

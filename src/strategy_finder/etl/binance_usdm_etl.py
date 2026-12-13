@@ -96,11 +96,13 @@ class BinanceUsdmVisionETL:
                 month,
             ),
         ]
-        records = [record for record in records if record is not None]
+        typed_records: list[PartitionManifestRecord] = [
+            record for record in records if record is not None
+        ]
         liquidations = await self.ingest_monthly_liquidations(symbol, year, month)
         if liquidations is not None:
-            records.append(liquidations)
-        return records
+            typed_records.append(liquidations)
+        return typed_records
 
     async def _optional_dataset(
         self,
@@ -112,7 +114,8 @@ class BinanceUsdmVisionETL:
     ) -> PartitionManifestRecord | None:
         """Skip archives the exchange never published (HTTP 404) for this period."""
         try:
-            return await awaitable
+            result: PartitionManifestRecord | None = await awaitable
+            return result
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
                 logger.warning(
@@ -315,8 +318,17 @@ class BinanceUsdmVisionETL:
     ) -> PartitionManifestRecord:
         ym = f"{year:04d}-{month:02d}"
         url = f"{self.BASE_VISION_URL}/metrics/{symbol}/{symbol}-metrics-{ym}.zip"
-        async with self._extracted_csv(url) as csv_path:
-            df = pl.read_csv(csv_path, has_header=True, infer_schema_length=1000)
+        try:
+            async with self._extracted_csv(url) as csv_path:
+                df = pl.read_csv(csv_path, has_header=True, infer_schema_length=1000)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            # Binance Vision publishes metrics only as DAILY archives
+            # (docs/10 §4): fall back to the per-day files for this month and
+            # re-raise the 404 only if no daily archive exists either (the
+            # optional-dataset wrapper then records the skip explicitly).
+            df = await self._fetch_daily_metrics(symbol, year, month)
         create_col = "create_time" if "create_time" in df.columns else df.columns[0]
         oi_col = (
             "sum_open_interest_value"
@@ -330,6 +342,27 @@ class BinanceUsdmVisionETL:
             pl.col(oi_col).cast(pl.Float64).alias("open_interest_usdt"),
         )
         return self._persist(normalized, "metrics", symbol, year, month)
+
+    async def _fetch_daily_metrics(self, symbol: str, year: int, month: int) -> pl.DataFrame:
+        import calendar as _calendar
+
+        daily_root = "https://data.binance.vision/data/futures/um/daily/metrics"
+        frames: list[pl.DataFrame] = []
+        last_404: httpx.HTTPStatusError | None = None
+        for day in range(1, _calendar.monthrange(year, month)[1] + 1):
+            ymd = f"{year:04d}-{month:02d}-{day:02d}"
+            url = f"{daily_root}/{symbol}/{symbol}-metrics-{ymd}.zip"
+            try:
+                async with self._extracted_csv(url) as csv_path:
+                    frames.append(pl.read_csv(csv_path, has_header=True, infer_schema_length=1000))
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    raise
+                last_404 = exc
+        if not frames:
+            assert last_404 is not None
+            raise last_404
+        return pl.concat(frames, how="vertical")
 
     async def ingest_monthly_liquidations(
         self, symbol: str, year: int, month: int

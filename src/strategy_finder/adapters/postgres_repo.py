@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from strategy_finder.domain.state_machine import (
@@ -87,15 +88,20 @@ class PostgresGovernanceRepository:
         validate_transition(from_state, outcome.next_state)
         async with self._session_factory() as session, session.begin():
             row = (
-                await session.execute(
-                    text(
-                        "SELECT campaign_id, hypothesis_id, current_state, initial_capital_brl, "
-                        "allocated_compute_budget_sec, consumed_compute_sec "
-                        "FROM research_campaigns WHERE campaign_id = :cid FOR UPDATE"
-                    ),
-                    {"cid": campaign_id},
+                (
+                    await session.execute(
+                        text(
+                            "SELECT campaign_id, hypothesis_id, current_state, "
+                            "initial_capital_brl, "
+                            "allocated_compute_budget_sec, consumed_compute_sec "
+                            "FROM research_campaigns WHERE campaign_id = :cid FOR UPDATE"
+                        ),
+                        {"cid": campaign_id},
+                    )
                 )
-            ).mappings().first()
+                .mappings()
+                .first()
+            )
             if row is None:
                 raise KeyError(f"Campaign not found: {campaign_id}")
             if row["current_state"] != from_state.value:
@@ -118,7 +124,7 @@ class PostgresGovernanceRepository:
                     "cid": campaign_id,
                 },
             )
-            await session.execute(
+            inserted = await session.execute(
                 text(
                     "INSERT INTO state_transition_log "
                     "(campaign_id, from_state, to_state, actor, failure_taxonomy, "
@@ -136,6 +142,13 @@ class PostgresGovernanceRepository:
                     "meta": json.dumps(outcome.evidence_payload, default=str),
                 },
             )
+            if int(cast(CursorResult[Any], inserted).rowcount or 0) == 0:
+                # Same evidence_hash was already logged: replaying it must not
+                # advance state without an audit row (docs/05 §2B atomicity).
+                raise RuntimeError(
+                    "Duplicate evidence_hash for campaign; transition rolled back "
+                    f"(hash={outcome.evidence_hash})"
+                )
             await self._persist_stage_artifacts(session, campaign_id, outcome)
 
         return CampaignContext(
@@ -164,7 +177,7 @@ class PostgresGovernanceRepository:
             from_state,
             StageOutcome(
                 next_state=to_state,
-                failure_taxonomy=failure_taxonomy,
+                failure_taxonomy=FailureTaxonomy(failure_taxonomy),
                 evidence_payload=metadata,
                 elapsed_compute_sec=elapsed_compute_sec,
             ),
@@ -238,20 +251,35 @@ class PostgresGovernanceRepository:
             await session.execute(
                 text(
                     "INSERT INTO statistical_validations (campaign_id, dsr, pbo, "
-                    "median_oos_sharpe, bootstrap_pvalue, passed_gate_08) "
-                    "VALUES (:cid, :dsr, :pbo, :med, :pval, :passed) "
+                    "median_oos_sharpe, bootstrap_pvalue, passed_gate_08, "
+                    "selected_variant_index, k_effective_trials, k_historical_trials, "
+                    "is_oos_slope, perturbed_oos_sharpe) "
+                    "VALUES (:cid, :dsr, :pbo, :med, :pval, :passed, :sel, :keff, "
+                    ":khist, :slope, :pert) "
                     "ON CONFLICT (campaign_id) DO UPDATE SET dsr = EXCLUDED.dsr, "
                     "pbo = EXCLUDED.pbo, median_oos_sharpe = EXCLUDED.median_oos_sharpe, "
                     "bootstrap_pvalue = EXCLUDED.bootstrap_pvalue, "
-                    "passed_gate_08 = EXCLUDED.passed_gate_08"
+                    "passed_gate_08 = EXCLUDED.passed_gate_08, "
+                    "selected_variant_index = EXCLUDED.selected_variant_index, "
+                    "k_effective_trials = EXCLUDED.k_effective_trials, "
+                    "k_historical_trials = EXCLUDED.k_historical_trials, "
+                    "is_oos_slope = EXCLUDED.is_oos_slope, "
+                    "perturbed_oos_sharpe = EXCLUDED.perturbed_oos_sharpe"
                 ),
                 {
                     "cid": campaign_id,
-                    "dsr": float(ev.get("dsr", 0.0)),
-                    "pbo": float(ev.get("pbo", 1.0)),
-                    "med": float(ev.get("median_oos_sharpe", 0.0)),
-                    "pval": float(ev.get("bootstrap_pvalue", 1.0)),
+                    # Stage 08 emits complete evidence for every verdict;
+                    # missing keys stay NULL instead of fabricated 0.0/1.0.
+                    "dsr": ev.get("dsr"),
+                    "pbo": ev.get("pbo"),
+                    "med": ev.get("median_oos_sharpe"),
+                    "pval": ev.get("bootstrap_pvalue"),
                     "passed": state == CampaignState.STATISTICALLY_VALIDATED,
+                    "sel": ev.get("selected_variant_index"),
+                    "keff": ev.get("k_eff"),
+                    "khist": ev.get("k_historical"),
+                    "slope": ev.get("is_oos_slope"),
+                    "pert": ev.get("perturbed_oos_sharpe"),
                 },
             )
 
@@ -262,10 +290,13 @@ class PostgresGovernanceRepository:
             await session.execute(
                 text(
                     "INSERT INTO economic_qualifications (campaign_id, delta_r_brl_hedged, "
+                    "delta_r_brl_unhedged, tesouro_selic_net_brl_return, "
                     "required_risk_premium_period, max_drawdown_oos, passed_gate_09) "
-                    "VALUES (:cid, :delta, :required, :dd, :passed) "
+                    "VALUES (:cid, :delta, :delta_unh, :tesouro, :required, :dd, :passed) "
                     "ON CONFLICT (campaign_id) DO UPDATE SET "
                     "delta_r_brl_hedged = EXCLUDED.delta_r_brl_hedged, "
+                    "delta_r_brl_unhedged = EXCLUDED.delta_r_brl_unhedged, "
+                    "tesouro_selic_net_brl_return = EXCLUDED.tesouro_selic_net_brl_return, "
                     "required_risk_premium_period = EXCLUDED.required_risk_premium_period, "
                     "max_drawdown_oos = EXCLUDED.max_drawdown_oos, "
                     "passed_gate_09 = EXCLUDED.passed_gate_09"
@@ -273,6 +304,8 @@ class PostgresGovernanceRepository:
                 {
                     "cid": campaign_id,
                     "delta": float(ev.get("delta_r_brl_hedged", 0.0)),
+                    "delta_unh": ev.get("delta_r_brl_unhedged"),
+                    "tesouro": ev.get("tesouro_selic_net_brl"),
                     "required": float(ev.get("required_excess_period", 0.0)),
                     "dd": float(ev.get("max_drawdown_oos", 0.0)),
                     "passed": state == CampaignState.ECONOMICALLY_QUALIFIED,
@@ -297,12 +330,15 @@ class PostgresGovernanceRepository:
                     text(
                         "INSERT INTO admitted_strategies "
                         "(artifact_id, campaign_id, manifest_yaml, manifest_sha256, "
-                        "ssh_signature_blob, deployment_stage, allocated_capital_brl) "
-                        "VALUES (:aid, :cid, :yaml, :sha, :sig, :stage, :capital) "
+                        "ssh_signature_blob, compiler_signature_blob, "
+                        "compiler_signer_identity, deployment_stage, allocated_capital_brl) "
+                        "VALUES (:aid, :cid, :yaml, :sha, :sig, :sig, :ident, :stage, :capital) "
                         "ON CONFLICT (artifact_id) DO UPDATE SET "
                         "manifest_yaml = EXCLUDED.manifest_yaml, "
                         "manifest_sha256 = EXCLUDED.manifest_sha256, "
                         "ssh_signature_blob = EXCLUDED.ssh_signature_blob, "
+                        "compiler_signature_blob = EXCLUDED.compiler_signature_blob, "
+                        "compiler_signer_identity = EXCLUDED.compiler_signer_identity, "
                         "deployment_stage = EXCLUDED.deployment_stage, "
                         "allocated_capital_brl = EXCLUDED.allocated_capital_brl"
                     ),
@@ -312,6 +348,7 @@ class PostgresGovernanceRepository:
                         "yaml": str(manifest_yaml),
                         "sha": str(manifest_sha256),
                         "sig": str(signature_blob),
+                        "ident": str(ev.get("signer_identity") or "strategy-finder-compiler@local"),
                         "stage": deployment_stage,
                         "capital": float(ev.get("allocated_capital_brl", 0.0)),
                     },
@@ -354,18 +391,23 @@ class PostgresGovernanceRepository:
     ) -> None:
         async with self._session_factory() as session:
             row = (
-                await session.execute(
-                    text(
-                        "SELECT h.mechanism_family::text AS family, c.consumed_compute_sec, "
-                        "COALESCE(eq.delta_r_brl_hedged, 0.0) AS realized_delta_r "
-                        "FROM research_campaigns c "
-                        "JOIN hypotheses h ON c.hypothesis_id = h.hypothesis_id "
-                        "LEFT JOIN economic_qualifications eq ON c.campaign_id = eq.campaign_id "
-                        "WHERE c.campaign_id = :cid"
-                    ),
-                    {"cid": campaign_id},
+                (
+                    await session.execute(
+                        text(
+                            "SELECT h.mechanism_family::text AS family, c.consumed_compute_sec, "
+                            "COALESCE(eq.delta_r_brl_hedged, 0.0) AS realized_delta_r "
+                            "FROM research_campaigns c "
+                            "JOIN hypotheses h ON c.hypothesis_id = h.hypothesis_id "
+                            "LEFT JOIN economic_qualifications eq "
+                            "ON c.campaign_id = eq.campaign_id "
+                            "WHERE c.campaign_id = :cid"
+                        ),
+                        {"cid": campaign_id},
+                    )
                 )
-            ).mappings().first()
+                .mappings()
+                .first()
+            )
         if row is None:
             return
         await self.update_evoi_priors(
@@ -394,7 +436,7 @@ class PostgresGovernanceRepository:
                 )
             ).fetchone()
             if row is None:
-                alpha, beta, mean_cost, mean_dr = 1.0 + d_alpha, 4.0 + d_beta, 60.0, 0.067
+                alpha, beta, mean_cost, mean_dr = 1.0 + d_alpha, 4.0 + d_beta, 120.0, 0.075
             else:
                 alpha = float(row[0]) + d_alpha
                 beta = float(row[1]) + d_beta
@@ -403,7 +445,7 @@ class PostgresGovernanceRepository:
                 if realized_delta_r is not None:
                     mean_dr = 0.80 * mean_dr + 0.20 * realized_delta_r
                     if d_alpha >= 0.9:
-                        mean_dr = max(mean_dr, 0.067)
+                        mean_dr = max(mean_dr, 0.075)
 
             await session.execute(
                 text(
@@ -450,7 +492,8 @@ class PostgresGovernanceRepository:
             rows = (
                 await session.execute(
                     text(
-                        "SELECT code, mechanism_family::text, target_cadence, feature_signature "
+                        "SELECT code, mechanism_family::text, target_cadence, feature_signature, "
+                        "expected_holding_bars_min, expected_holding_bars_max "
                         "FROM hypotheses"
                     )
                 )
@@ -461,6 +504,11 @@ class PostgresGovernanceRepository:
                 "mechanism_family": r[1],
                 "target_cadence": r[2],
                 "feature_signature": r[3] or [],
+                "expected_holding_bars_min": r[4],
+                "expected_holding_bars_max": r[5],
+                "holding_midpoint": (
+                    0.5 * (int(r[4]) + int(r[5])) if r[4] is not None and r[5] is not None else None
+                ),
             }
             for r in rows
         ]
@@ -473,9 +521,10 @@ class PostgresGovernanceRepository:
             "INSERT INTO hypotheses (code, mechanism_family, economic_rationale, "
             "falsification_criterion, target_cadence, expected_holding_bars_min, "
             "expected_holding_bars_max, planned_variant_count_m, evoi_priority_score, "
-            "feature_signature) VALUES (:code, :mechanism_family, :economic_rationale, "
+            "feature_signature, parent_hypothesis_id) VALUES (:code, :mechanism_family, "
+            ":economic_rationale, "
             ":falsification_criterion, :target_cadence, :holding_min, :holding_max, "
-            ":variant_count, :evoi_score, CAST(:features AS jsonb)) "
+            ":variant_count, :evoi_score, CAST(:features AS jsonb), CAST(:parent_id AS uuid)) "
             "ON CONFLICT (code) DO UPDATE SET "
             "evoi_priority_score = EXCLUDED.evoi_priority_score"
         )
@@ -491,6 +540,7 @@ class PostgresGovernanceRepository:
                 "variant_count": int(r.get("planned_variant_count_m", 1)),
                 "evoi_score": float(r["evoi_priority_score"]),
                 "features": json.dumps(r.get("required_features", [])),
+                "parent_id": r.get("parent_hypothesis_id"),
             }
             for r in records
         ]
@@ -507,6 +557,7 @@ class PostgresGovernanceRepository:
         ssh_signature_blob: str,
         deployment_stage: str,
         allocated_capital_brl: float,
+        compiler_signer_identity: str = "strategy-finder-compiler@local",
     ) -> None:
         """Persist or update an admitted artifact for the Trader Bot to load."""
         async with self._session_factory() as session, session.begin():
@@ -514,12 +565,15 @@ class PostgresGovernanceRepository:
                 text(
                     "INSERT INTO admitted_strategies "
                     "(artifact_id, campaign_id, manifest_yaml, manifest_sha256, "
-                    "ssh_signature_blob, deployment_stage, allocated_capital_brl) "
-                    "VALUES (:aid, :cid, :yaml, :sha, :sig, :stage, :capital) "
+                    "ssh_signature_blob, compiler_signature_blob, compiler_signer_identity, "
+                    "deployment_stage, allocated_capital_brl) "
+                    "VALUES (:aid, :cid, :yaml, :sha, :sig, :sig, :ident, :stage, :capital) "
                     "ON CONFLICT (artifact_id) DO UPDATE SET "
                     "manifest_yaml = EXCLUDED.manifest_yaml, "
                     "manifest_sha256 = EXCLUDED.manifest_sha256, "
                     "ssh_signature_blob = EXCLUDED.ssh_signature_blob, "
+                    "compiler_signature_blob = EXCLUDED.compiler_signature_blob, "
+                    "compiler_signer_identity = EXCLUDED.compiler_signer_identity, "
                     "deployment_stage = EXCLUDED.deployment_stage, "
                     "allocated_capital_brl = EXCLUDED.allocated_capital_brl"
                 ),
@@ -529,7 +583,53 @@ class PostgresGovernanceRepository:
                     "yaml": manifest_yaml,
                     "sha": manifest_sha256,
                     "sig": ssh_signature_blob,
+                    "ident": compiler_signer_identity,
                     "stage": deployment_stage,
+                    "capital": allocated_capital_brl,
+                },
+            )
+
+    async def fetch_admitted_strategy(self, artifact_id: str) -> dict[str, Any] | None:
+        """Return the admitted-strategy row (both signature envelopes) or None."""
+        async with self._session_factory() as session:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT artifact_id, campaign_id, manifest_yaml, manifest_sha256, "
+                            "ssh_signature_blob, compiler_signature_blob, "
+                            "compiler_signer_identity, human_signature_blob, "
+                            "human_signer_identity, deployment_stage, allocated_capital_brl "
+                            "FROM admitted_strategies WHERE artifact_id = :aid"
+                        ),
+                        {"aid": artifact_id},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        return dict(row) if row is not None else None
+
+    async def ratify_admitted_strategy(
+        self,
+        artifact_id: str,
+        human_signature_blob: str,
+        human_signer_identity: str,
+        allocated_capital_brl: float,
+    ) -> None:
+        """Record the human co-signature WITHOUT overwriting the compiler blob."""
+        async with self._session_factory() as session, session.begin():
+            await session.execute(
+                text(
+                    "UPDATE admitted_strategies SET deployment_stage = 'PRODUCTION', "
+                    "human_signature_blob = :sig, human_signer_identity = :ident, "
+                    "allocated_capital_brl = :capital, promoted_to_prod_at = now() "
+                    "WHERE artifact_id = :aid"
+                ),
+                {
+                    "aid": artifact_id,
+                    "sig": human_signature_blob,
+                    "ident": human_signer_identity,
                     "capital": allocated_capital_brl,
                 },
             )
@@ -537,54 +637,93 @@ class PostgresGovernanceRepository:
     async def report_artifact_halted(
         self,
         artifact_id: str,
-        reason: str,
-        telemetry: dict[str, Any],
+        reason_code: str,
+        diagnostics: dict[str, Any],
     ) -> None:
-        """Record a live drift halt and retire the associated campaign."""
-        evidence = hashlib.sha256(
-            json.dumps({"artifact": artifact_id, "reason": reason}, sort_keys=True).encode()
-        ).hexdigest()
+        """Record a live drift halt and retire the associated campaign.
+
+        Uses the campaign's *actual* current state (never a hardcoded
+        from_state), validates the transition through the state machine,
+        hashes the full halt metadata (artifact, campaign, reason and
+        telemetry), and guards the campaign UPDATE with the expected
+        state so a stale halt cannot overwrite a newer state.  Signature
+        matches the drift controller's GovernanceAlertPort kwargs.
+        """
         async with self._session_factory() as session, session.begin():
             row = (
-                await session.execute(
-                    text(
-                        "SELECT campaign_id, deployment_stage FROM admitted_strategies "
-                        "WHERE artifact_id = :aid"
-                    ),
-                    {"aid": artifact_id},
+                (
+                    await session.execute(
+                        text(
+                            "SELECT a.campaign_id, a.deployment_stage, c.current_state "
+                            "FROM admitted_strategies a "
+                            "JOIN research_campaigns c ON c.campaign_id = a.campaign_id "
+                            "WHERE a.artifact_id = :aid"
+                        ),
+                        {"aid": artifact_id},
+                    )
                 )
-            ).mappings().first()
+                .mappings()
+                .first()
+            )
             if row is None:
                 return
             campaign_id = row["campaign_id"]
+            from_state = CampaignState(row["current_state"])
+            if from_state == CampaignState.RETIRED_DRIFT_HALTED:
+                return  # already retired; halt is idempotent
+            validate_transition(from_state, CampaignState.RETIRED_DRIFT_HALTED)
+
+            evidence = hashlib.sha256(
+                json.dumps(
+                    {
+                        "artifact": artifact_id,
+                        "campaign_id": str(campaign_id),
+                        "from_state": from_state.value,
+                        "reason": reason_code,
+                        "telemetry": diagnostics,
+                    },
+                    sort_keys=True,
+                    default=str,
+                ).encode()
+            ).hexdigest()
+
             await session.execute(
                 text(
-                    "UPDATE admitted_strategies SET deployment_stage = 'RETIRED' "
+                    "UPDATE admitted_strategies SET deployment_stage = 'RETIRED', "
+                    "retired_at = now(), retirement_reason = :reason "
                     "WHERE artifact_id = :aid"
                 ),
-                {"aid": artifact_id},
+                {"aid": artifact_id, "reason": reason_code},
             )
-            await session.execute(
+            updated = await session.execute(
                 text(
                     "UPDATE research_campaigns SET current_state = 'RETIRED_DRIFT_HALTED', "
                     "failure_taxonomy = 'LIVE_SLIPPAGE_DRIFT', updated_at = now() "
-                    "WHERE campaign_id = :cid"
+                    "WHERE campaign_id = :cid AND current_state = :expected"
                 ),
-                {"cid": campaign_id},
+                {"cid": campaign_id, "expected": from_state.value},
             )
+            if int(cast(CursorResult[Any], updated).rowcount or 0) == 0:
+                raise RuntimeError(
+                    f"Campaign {campaign_id} state changed concurrently "
+                    f"(expected {from_state.value}); halt rolled back"
+                )
             await session.execute(
                 text(
                     "INSERT INTO state_transition_log "
                     "(campaign_id, from_state, to_state, actor, failure_taxonomy, "
                     "evidence_hash, metadata) "
-                    "VALUES (:cid, '10_ADMITTED_PRODUCTION', 'RETIRED_DRIFT_HALTED', "
+                    "VALUES (:cid, :from_s, 'RETIRED_DRIFT_HALTED', "
                     "'live_guard', 'LIVE_SLIPPAGE_DRIFT', :ehash, CAST(:meta AS jsonb)) "
                     "ON CONFLICT (campaign_id, evidence_hash) DO NOTHING"
                 ),
                 {
                     "cid": campaign_id,
+                    "from_s": from_state.value,
                     "ehash": evidence,
-                    "meta": json.dumps({"reason": reason, "telemetry": telemetry}, default=str),
+                    "meta": json.dumps(
+                        {"reason": reason_code, "telemetry": diagnostics}, default=str
+                    ),
                 },
             )
 
@@ -595,6 +734,10 @@ class PostgresGovernanceRepository:
         allocated_compute_budget_sec: float = 3600.0,
     ) -> UUID:
         """Create a campaign pinned to an existing hypothesis code."""
+        if initial_capital_brl < 5000.0:
+            raise ValueError("initial_capital_brl must be >= 5000 (docs/05)")
+        if allocated_compute_budget_sec <= 0:
+            raise ValueError("allocated_compute_budget_sec must be > 0 (docs/05)")
         async with self._session_factory() as session, session.begin():
             hypothesis_id = (
                 await session.execute(
@@ -604,7 +747,7 @@ class PostgresGovernanceRepository:
             ).scalar_one_or_none()
             if hypothesis_id is None:
                 raise KeyError(f"Hypothesis not found: {hypothesis_code}")
-            return (
+            created_id = (
                 await session.execute(
                     text(
                         "INSERT INTO research_campaigns "
@@ -620,6 +763,7 @@ class PostgresGovernanceRepository:
                     },
                 )
             ).scalar_one()
+            return UUID(str(created_id))
 
     async def register_calibration(
         self,
@@ -666,7 +810,7 @@ class PostgresGovernanceRepository:
     ) -> UUID:
         """Upsert the PiT dataset lineage row and return its snapshot id."""
         async with self._session_factory() as session, session.begin():
-            return (
+            snapshot_id = (
                 await session.execute(
                     text(
                         "INSERT INTO pit_dataset_snapshots "
@@ -684,35 +828,67 @@ class PostgresGovernanceRepository:
                     },
                 )
             ).scalar_one()
+        return UUID(str(snapshot_id))
+
+    async def sum_historical_trials(self, exclude_campaign_id: UUID) -> int:
+        """Effective trials accumulated by *other* campaigns (docs/04 §A).
+
+        Sums the CPCV-validated K_eff recorded at Gate 08 across the catalog,
+        excluding the campaign being validated (its own trials are already
+        counted via the current matrix's K_eff).
+        """
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT COALESCE(SUM(k_effective_trials), 0) "
+                        "FROM statistical_validations "
+                        "WHERE campaign_id <> :cid AND k_effective_trials IS NOT NULL"
+                    ),
+                    {"cid": exclude_campaign_id},
+                )
+            ).scalar_one()
+        return int(float(row))
 
     async def fetch_simulation_runs(self, campaign_id: UUID) -> list[dict[str, Any]]:
         """Return the per-variant simulation audit rows for Stage 08/09 derivation."""
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    text(
-                        "SELECT variant_index, sharpe_raw_is, liquidation_occurred, "
-                        "returns_parquet_uri FROM simulation_runs "
-                        "WHERE campaign_id = :cid ORDER BY variant_index"
-                    ),
-                    {"cid": campaign_id},
+                (
+                    await session.execute(
+                        text(
+                            "SELECT variant_index, sharpe_raw_is, liquidation_occurred, "
+                            "returns_parquet_uri FROM simulation_runs "
+                            "WHERE campaign_id = :cid ORDER BY variant_index"
+                        ),
+                        {"cid": campaign_id},
+                    )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
         return [dict(row) for row in rows]
 
     async def list_runnable_campaigns(self, limit: int = 10) -> list[UUID]:
         """Campaigns still inside the autonomous pipeline (excluding SHADOW/terminal)."""
         excluded = [state.value for state in TERMINAL_STATES]
+        # PRODUCTION is promoted only via ratify-prod and has no pipeline
+        # executor; including it would crash-loop the queue worker.
         excluded.append(CampaignState.ADMITTED_SHADOW.value)
+        excluded.append(CampaignState.ADMITTED_PRODUCTION.value)
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    text(
-                        "SELECT campaign_id FROM research_campaigns "
-                        "WHERE NOT (current_state::text = ANY(:excluded)) "
-                        "ORDER BY created_at ASC LIMIT :limit"
-                    ),
-                    {"excluded": excluded, "limit": int(limit)},
+                (
+                    await session.execute(
+                        text(
+                            "SELECT campaign_id FROM research_campaigns "
+                            "WHERE NOT (current_state::text = ANY(:excluded)) "
+                            "ORDER BY created_at ASC LIMIT :limit"
+                        ),
+                        {"excluded": excluded, "limit": int(limit)},
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         return list(rows)

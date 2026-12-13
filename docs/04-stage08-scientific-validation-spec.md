@@ -122,6 +122,8 @@ Mesmo com $\text{DSR} \ge 0{,}95$, séries financeiras possuem agrupamento de vo
 
 1. Extraia a série de retornos brutos do ativo subjacente $r_t$ e a série de posições assinadas geradas pela estratégia $w_{t-1} \in [-L_{\max}, L_{\max}]$.
 2. Gere $B = 2.000$ séries sintéticas sob a hipótese nula aplicando **Stationary Block Bootstrap** (Politis & Romano) sobre o vetor de sinais $w_{t-1}$, com tamanho médio de bloco $L_{\text{bloco}}$ estimado automaticamente pelo comprimento de autocorrelação dos sinais. Isso preserva a frequência de trades, o *turnover* e o custo total pago à Binance, mas rompe o alinhamento causal entre sinal e retorno futuro.
+
+> **Nota de implementação:** o Stage 08 recebe apenas a matriz de retornos líquidos por variante (contrato em `s08_scientific_validation.py`), portanto o bootstrap implementado é o *Stationary Block Bootstrap* (Politis–Romano, blocos geométricos com comprimento médio estimado pela autocorrelação dos retornos centrados) nessa série — não o recompute sinal-a-sinal com taxas/funding por permutação, que exigiria replay no Stage 07 e está fora do contrato do gate. A autocorrelação é estimada defasagem-1 e o comprimento é truncado em $[5, 50]$.
 3. Recalcule o retorno líquido (incluindo taxas e *funding*) para cada uma das $B$ séries permutadas, obtendo $\{\text{SR}_{\text{null}}^{(1)}, \dots, \text{SR}_{\text{null}}^{(B)}\}$.
 4. Calcule o *p-value* empírico:
 

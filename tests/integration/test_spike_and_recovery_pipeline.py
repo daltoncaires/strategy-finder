@@ -21,7 +21,7 @@ from strategy_finder.stages.s07_research_engine import (
 )
 
 
-def _panel(n: int = 600) -> pl.DataFrame:
+def _panel(n: int = 2600) -> pl.DataFrame:
     rng = np.random.default_rng(2026)
     ts = np.arange(n, dtype=np.int64) * 300_000_000 + 1_700_000_000_000_000
     close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.002, n)))

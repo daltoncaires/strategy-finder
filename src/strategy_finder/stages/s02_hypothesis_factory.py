@@ -47,24 +47,61 @@ class CandidateHypothesisBlueprint(BaseModel):
         return self
 
 
+#: Cadence compute-cost multipliers (docs/11 §EVOI): intraday data costs more flops.
+CADENCE_COST_MULTIPLIER: dict[str, float] = {
+    "1m": 3.0,
+    "5m": 1.5,
+    "15m": 1.0,
+    "1h": 0.6,
+    "4h": 0.4,
+}
+
+#: Non-informative prior for families absent from the catalog (docs/05 defaults):
+#: Beta(1, 4), E[ΔR]=0.075, mean compute 120s.  Single source for both paths.
+DEFAULT_PRIOR: tuple[float, float, float, float] = (1.0, 4.0, 0.075, 120.0)
+
+
+def _holding_midpoint(existing: dict[str, Any]) -> float | None:
+    if "holding_midpoint" in existing:
+        return float(existing["holding_midpoint"])
+    lo = existing.get("expected_holding_bars_min", existing.get("holding_min"))
+    hi = existing.get("expected_holding_bars_max", existing.get("holding_max"))
+    if lo is None or hi is None:
+        return None
+    return 0.5 * (float(lo) + float(hi))
+
+
 class EvoIScorer:
-    """Computes Expected Value of Information (EVOI) with structural novelty penalty."""
+    """Computes Expected Value of Information (EVOI) with structural novelty penalty.
+
+    Implements docs/11: structural similarity (family 0.35 + cadence 0.15 +
+    log-decayed holding horizon 0.20 + feature Jaccard 0.30, same-code skipped,
+    capped at 0.95) and a cadence-scaled compute cost ``base * mult * M/20``
+    plus the multiplicity penalty, floored at 1.0, rounded to 6dp.
+    """
 
     def __init__(self, kappa: float = 0.50, lambda_mult: float = 4.50) -> None:
         self.kappa = kappa
         self.lambda_mult = lambda_mult
 
     @staticmethod
-    def structural_similarity(
-        h: CandidateHypothesisBlueprint, existing: dict[str, Any]
-    ) -> float:
+    def structural_similarity(h: CandidateHypothesisBlueprint, existing: dict[str, Any]) -> float:
+        if existing.get("code") == h.code:
+            return 0.0
         fam_match = 1.0 if h.mechanism_family == existing.get("mechanism_family") else 0.0
-        cad_match = 1.0 if h.target_cadence == existing.get("target_cadence") else 0.0
+        cad_match = 1.0 if h.target_cadence == existing.get("target_cadence") else 0.3
         ex_feats = set(existing.get("feature_signature", []))
         h_feats = set(h.required_features)
         union = h_feats | ex_feats
         jaccard = len(h_feats & ex_feats) / len(union) if union else 0.0
-        sim = 0.35 * fam_match + 0.15 * cad_match + 0.30 * jaccard
+        cand_mid = 0.5 * (h.expected_holding_bars_min + h.expected_holding_bars_max)
+        past_mid = _holding_midpoint(existing)
+        if past_mid is None:
+            horizon_sim = 0.0
+        else:
+            ratio = max(cand_mid, past_mid) / max(1.0, min(cand_mid, past_mid))
+            horizon_sim = 1.0 / (1.0 + math.log(ratio))
+        sim = 0.35 * fam_match + 0.15 * cad_match + 0.20 * horizon_sim + 0.30 * jaccard
         return min(0.95, sim)
 
     def score(
@@ -76,6 +113,10 @@ class EvoIScorer:
         mean_compute_cost_sec: float,
         existing_signatures: list[dict[str, Any]],
     ) -> float:
+        if alpha <= 0.0 or beta <= 0.0:
+            raise ValueError("EVOI prior alpha/beta must be > 0")
+        if mean_compute_cost_sec < 0.0 or not math.isfinite(mean_expected_delta_r):
+            raise ValueError("EVOI prior cost/expected delta must be finite and cost >= 0")
         p_hat = alpha / (alpha + beta)
         sigma = math.sqrt((alpha * beta) / (((alpha + beta) ** 2) * (alpha + beta + 1.0)))
         rho_max = max(
@@ -83,8 +124,11 @@ class EvoIScorer:
             default=0.0,
         )
         novelty = max(0.05, 1.0 - rho_max)
-        denom = mean_compute_cost_sec + self.lambda_mult * h.planned_variant_count_m
-        return ((p_hat + self.kappa * sigma) * mean_expected_delta_r * novelty / denom) * 10000.0
+        cadence_mult = CADENCE_COST_MULTIPLIER[h.target_cadence]
+        est_compute = mean_compute_cost_sec * cadence_mult * (h.planned_variant_count_m / 20.0)
+        denom = max(1.0, est_compute + self.lambda_mult * h.planned_variant_count_m)
+        value = ((p_hat + self.kappa * sigma) * mean_expected_delta_r * novelty / denom) * 10000.0
+        return round(value, 6)
 
 
 class Stage02HypothesisFactory:
@@ -107,7 +151,7 @@ class Stage02HypothesisFactory:
         scored_records: list[dict[str, Any]] = []
         for bp in blueprints:
             alpha, beta, mean_dr, mean_cost = priors_by_family.get(
-                bp.mechanism_family, (1.0, 4.0, 0.067, 60.0)
+                bp.mechanism_family, DEFAULT_PRIOR
             )
             evoi = self.scorer.score(bp, alpha, beta, mean_dr, mean_cost, existing_signatures)
             scored_records.append(
@@ -121,7 +165,9 @@ class Stage02HypothesisFactory:
                     "expected_holding_bars_max": bp.expected_holding_bars_max,
                     "planned_variant_count_m": bp.planned_variant_count_m,
                     "required_features": list(bp.required_features),
-                    "parent_hypothesis_id": bp.parent_hypothesis_id,
+                    "parent_hypothesis_id": (
+                        str(bp.parent_hypothesis_id) if bp.parent_hypothesis_id else None
+                    ),
                     "evoi_priority_score": evoi,
                 }
             )
@@ -165,8 +211,8 @@ class Stage02HypothesisFactory:
             family: (
                 getattr(p, "alpha_successes", 1.0),
                 getattr(p, "beta_failures", 4.0),
-                getattr(p, "mean_expected_delta_r", 0.067),
-                getattr(p, "mean_compute_cost_sec", 60.0),
+                getattr(p, "mean_expected_delta_r", DEFAULT_PRIOR[2]),
+                getattr(p, "mean_compute_cost_sec", DEFAULT_PRIOR[3]),
             )
             for family, p in priors.items()
         }

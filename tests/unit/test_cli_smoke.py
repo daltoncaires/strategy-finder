@@ -12,6 +12,12 @@ from typer.testing import CliRunner
 from strategy_finder.domain.state_machine import CampaignState
 from strategy_finder.orchestration import cli
 
+
+@pytest.fixture(autouse=True)
+def _db_env_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRATEGY_FINDER_DB_URL", "postgresql+asyncpg://x/y")
+
+
 runner = CliRunner()
 
 CAMPAIGN_ID = "11111111-1111-1111-1111-111111111111"
@@ -29,12 +35,17 @@ def test_db_url_prefers_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cli._db_url() == "postgresql+asyncpg://x/y"
 
 
-def test_db_url_falls_back_to_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_db_url_fails_closed_without_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("STRATEGY_FINDER_DB_URL", raising=False)
+    monkeypatch.delenv("STRATEGY_FINDER_ALLOW_DEFAULT_DB_URL", raising=False)
+    with pytest.raises(RuntimeError, match="not set"):
+        cli._db_url()
+    monkeypatch.setenv("STRATEGY_FINDER_ALLOW_DEFAULT_DB_URL", "1")
     assert cli._db_url().startswith("postgresql+asyncpg://")
 
 
 def test_init_db_invokes_alembic(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRATEGY_FINDER_ALLOW_DEFAULT_DB_URL", "1")
     calls: dict[str, str] = {}
 
     def fake_upgrade(cfg: object, revision: str) -> None:
@@ -174,9 +185,7 @@ class _FakeEngine:
 
 
 class _FakeRunner:
-    def __init__(
-        self, repo: object, registry: object, metrics: object = None
-    ) -> None:
+    def __init__(self, repo: object, registry: object, metrics: object = None) -> None:
         self.repo = repo
         self.registry = registry
         self.metrics = metrics
@@ -190,9 +199,7 @@ class _FakeRunner:
         )
 
 
-def test_run_campaign_emits_context_json(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_run_campaign_emits_context_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import strategy_finder.orchestration.pipeline as pipeline_mod
     import strategy_finder.orchestration.runner as runner_mod
 
@@ -216,6 +223,7 @@ def test_run_campaign_emits_context_json(
 
 class _FakeSigner:
     PRODUCTION_NAMESPACE = "strategy-finder.prod-ratification.v1"
+    COMPILER_NAMESPACE = "strategy-finder.manifest.v1"
 
     def __init__(self, allowed_signers_file: Path) -> None:
         self.allowed_signers_file = allowed_signers_file
@@ -240,6 +248,20 @@ class _FakeRepo:
     async def register_admitted_strategy(self, **kwargs: object) -> None:
         self.registered = kwargs
 
+    async def fetch_admitted_strategy(self, artifact_id: str) -> dict[str, object]:
+        return {
+            "artifact_id": artifact_id,
+            "campaign_id": UUID(CAMPAIGN_ID),
+            "manifest_yaml": "metadata:\n  artifact_id: art_123\n  allocated_capital_brl: 250000\n",
+            "manifest_sha256": "c" * 64,
+            "compiler_signature_blob": "compiler-blob",
+            "compiler_signer_identity": "strategy-finder-compiler@local",
+            "ssh_signature_blob": "compiler-blob",
+        }
+
+    async def ratify_admitted_strategy(self, **kwargs: object) -> None:
+        self.registered = kwargs
+
     async def commit_stage(
         self, campaign_id: UUID, state: object, outcome: object, actor: str
     ) -> object:
@@ -256,10 +278,14 @@ def test_ratify_prod_promotes_shadow_campaign(
 
     repo = _FakeRepo()
     monkeypatch.setattr(signer_mod, "SshManifestSigner", _FakeSigner)
+    monkeypatch.setenv("STRATEGY_FINDER_DB_URL", "postgresql+asyncpg://x/y")
     monkeypatch.setattr(cli, "_make_repo", lambda url: (repo, _FakeEngine()))
 
     manifest = tmp_path / "manifest.yaml"
-    manifest.write_text("metadata:\n  artifact_id: art_123\n", encoding="utf-8")
+    manifest.write_text(
+        "metadata:\n  artifact_id: art_123\n  allocated_capital_brl: 250000\n",
+        encoding="utf-8",
+    )
     signature = tmp_path / "signature.txt"
     signature.write_text("ssh-signature-blob\n", encoding="utf-8")
 
@@ -283,13 +309,11 @@ def test_ratify_prod_promotes_shadow_campaign(
     )
     assert result.exit_code == 0
     assert "10_ADMITTED_PRODUCTION" in result.stdout
-    assert repo.registered["deployment_stage"] == "PRODUCTION"
-    assert repo.registered["artifact_id"] == "art_123"
+    assert repo.registered["human_signer_identity"] == "human@example.com"
+    assert repo.registered["allocated_capital_brl"] == 250000.0
 
 
-def test_ratify_prod_rejects_bad_signature(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_ratify_prod_rejects_bad_signature(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import strategy_finder.adapters.ssh_signer as signer_mod
 
     class _RejectingSigner(_FakeSigner):
@@ -300,7 +324,10 @@ def test_ratify_prod_rejects_bad_signature(
     monkeypatch.setattr(cli, "_make_repo", lambda url: (object(), _FakeEngine()))
 
     manifest = tmp_path / "manifest.yaml"
-    manifest.write_text("metadata:\n  artifact_id: art_123\n", encoding="utf-8")
+    manifest.write_text(
+        "metadata:\n  artifact_id: art_123\n  allocated_capital_brl: 250000\n",
+        encoding="utf-8",
+    )
     signature = tmp_path / "signature.txt"
     signature.write_text("bad\n", encoding="utf-8")
 
@@ -328,9 +355,7 @@ def test_ratify_prod_rejects_bad_signature(
 def _deps_config(tmp_path: Path) -> dict[str, object]:
     # _build_deps reads the manifest cadence to annualise the Stage 08 Sharpe.
     (tmp_path / "manifest.yaml").write_text(
-        "schema_version: strategy_manifest.v1\n"
-        "universe_and_clock:\n"
-        "  base_cadence: 5m\n",
+        "schema_version: strategy_manifest.v1\nuniverse_and_clock:\n  base_cadence: 5m\n",
         encoding="utf-8",
     )
     return {
@@ -436,9 +461,7 @@ def test_build_deps_returns_provider_reads_net_return(tmp_path: Path) -> None:
     import polars as pl
 
     config = _deps_config(tmp_path)
-    pl.DataFrame({"net_return": [0.01, -0.02, 0.03]}).write_parquet(
-        config["returns_parquet"]
-    )
+    pl.DataFrame({"net_return": [0.01, -0.02, 0.03]}).write_parquet(config["returns_parquet"])
 
     deps = cli._build_deps(config)
     bundle = deps.stage08_returns_provider(None)
@@ -500,7 +523,10 @@ def test_ratify_prod_rejects_non_shadow_campaign(
     monkeypatch.setattr(cli, "_make_repo", lambda url: (_WrongStateRepo(), _FakeEngine()))
 
     manifest = tmp_path / "manifest.yaml"
-    manifest.write_text("metadata:\n  artifact_id: art_123\n", encoding="utf-8")
+    manifest.write_text(
+        "metadata:\n  artifact_id: art_123\n  allocated_capital_brl: 250000\n",
+        encoding="utf-8",
+    )
     signature = tmp_path / "signature.txt"
     signature.write_text("blob\n", encoding="utf-8")
 

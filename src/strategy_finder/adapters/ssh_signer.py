@@ -39,9 +39,7 @@ class SshManifestSigner:
         allowed_signers_file: Path | None = None,
     ) -> None:
         self._priv_key = private_key_path.resolve() if private_key_path else None
-        self._allowed_signers = (
-            allowed_signers_file.resolve() if allowed_signers_file else None
-        )
+        self._allowed_signers = allowed_signers_file.resolve() if allowed_signers_file else None
 
     @staticmethod
     def canonical_sha256(payload: dict[str, Any]) -> str:
@@ -67,6 +65,21 @@ class SshManifestSigner:
         payload_bytes = manifest_yaml.encode("utf-8")
         digest = self.compute_canonical_sha256(payload_bytes)
 
+        try:
+            return self._sign_with_keygen(
+                manifest_yaml, signer_identity, namespace, payload_bytes, digest
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CryptographicSignatureError("ssh-keygen -Y sign timed out") from exc
+
+    def _sign_with_keygen(
+        self,
+        manifest_yaml: str,
+        signer_identity: str,
+        namespace: str,
+        payload_bytes: bytes,
+        digest: str,
+    ) -> SignedManifestEnvelope:
         with tempfile.TemporaryDirectory(prefix="sf_ssh_sign_") as tmp:
             payload_file = Path(tmp) / "manifest.yaml"
             payload_file.write_bytes(payload_bytes)
@@ -118,23 +131,26 @@ class SshManifestSigner:
         with tempfile.TemporaryDirectory(prefix="sf_ssh_verify_") as tmp:
             sig_file = Path(tmp) / "manifest.yaml.sig"
             sig_file.write_text(envelope.signature_blob + os.linesep, encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    "ssh-keygen",
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(self._allowed_signers),
-                    "-I",
-                    envelope.signer_identity,
-                    "-n",
-                    envelope.namespace,
-                    "-s",
-                    str(sig_file),
-                ],
-                input=payload_bytes,
-                capture_output=True,
-                check=False,
-                timeout=10,
-            )
+            try:
+                proc = subprocess.run(
+                    [
+                        "ssh-keygen",
+                        "-Y",
+                        "verify",
+                        "-f",
+                        str(self._allowed_signers),
+                        "-I",
+                        envelope.signer_identity,
+                        "-n",
+                        envelope.namespace,
+                        "-s",
+                        str(sig_file),
+                    ],
+                    input=payload_bytes,
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise CryptographicSignatureError("ssh-keygen -Y verify timed out") from exc
             return proc.returncode == 0

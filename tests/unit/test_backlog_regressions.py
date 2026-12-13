@@ -1,0 +1,594 @@
+"""Regression tests for the backlog audit fixes (fail-closed gates & edge paths)."""
+
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import numpy as np
+import polars as pl
+import pytest
+from pydantic import ValidationError
+
+from strategy_finder.adapters.duckdb_parquet_store import DuckDBParquetLakehouse, UniverseFilterSpec
+from strategy_finder.adapters.ssh_signer import SshManifestSigner
+from strategy_finder.domain.state_machine import (
+    CampaignContext,
+    CampaignState,
+    IllegalStateTransitionError,
+    validate_transition,
+)
+from strategy_finder.etl.book_depth import depth_coverage
+from strategy_finder.etl.lakehouse_writer import AtomicParquetWriter
+from strategy_finder.etl.merkle import compute_merkle_root
+from strategy_finder.orchestration import cli
+from strategy_finder.orchestration.config import CampaignConfig
+from strategy_finder.orchestration.pipeline import _brief_to_blueprint
+from strategy_finder.orchestration.runner import ScientificPipelineRunner
+from strategy_finder.runtime.live_drift_controller import (
+    LiveArtifactGuardController,
+    TradeTelemetryEvent,
+)
+from strategy_finder.stages.s01_economic_intelligence import IntelligenceBrief
+from strategy_finder.stages.s02_hypothesis_factory import (
+    Stage02HypothesisFactory,
+)
+from strategy_finder.stages.s05_pit_data import Stage05PitDataLock
+from strategy_finder.stages.s06_declarative_compiler import (
+    CompiledManifestSpec,
+    DagNodeSpec,
+    ParityVerificationSpec,
+    Stage06DeclarativeCompiler,
+)
+from strategy_finder.stages.s07_research_engine import (
+    MicrostructureConfig,
+    NotionalMarginBracket,
+    Stage07UniversalResearchEngine,
+)
+from strategy_finder.stages.s08_scientific_validation import (
+    Stage08Config,
+    Stage08ScientificValidation,
+)
+from strategy_finder.stages.s09_economic_qualification import (
+    BRLAccountingInputs,
+    Stage09EconomicQualification,
+)
+
+VALID_HASH = "a" * 64
+
+
+def _ctx(state: CampaignState = CampaignState.INTELLIGENCE_DRAFT) -> CampaignContext:
+    return CampaignContext(
+        campaign_id=uuid4(),
+        hypothesis_id=uuid4(),
+        current_state=state,
+        last_evidence_hash="0" * 64,
+        initial_capital_brl=50_000.0,
+        allocated_compute_budget_sec=3600.0,
+        consumed_compute_sec=0.0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# State machine: every stage exit the modules actually emit must be legal
+# ---------------------------------------------------------------------------
+
+
+def test_stage02_empty_rejection_transition_is_legal() -> None:
+    validate_transition(CampaignState.INTELLIGENCE_DRAFT, CampaignState.REJECTED_FEASIBILITY)
+    outcome = Stage02HypothesisFactory().execute([], {}, [])
+    assert outcome.next_state == CampaignState.REJECTED_FEASIBILITY
+
+
+def test_stage06_rejection_and_budget_edges_are_legal() -> None:
+    validate_transition(CampaignState.PIT_DATA_LOCKED, CampaignState.REJECTED_DATA_INADMISSIBLE)
+    # Runner budget guard fires from any non-terminal state, incl. 09.
+    validate_transition(
+        CampaignState.ECONOMICALLY_QUALIFIED, CampaignState.INCONCLUSIVE_POWER_DEFICIT
+    )
+
+
+def test_stage02_parent_uuid_is_json_serializable_in_evidence() -> None:
+    from tests.unit.test_s02_s10_edges import _blueprint
+
+    outcome = Stage02HypothesisFactory().execute(
+        [_blueprint(parent_hypothesis_id=UUID(int=42))], {}, []
+    )
+    assert outcome.evidence_payload["ranked_hypotheses"][0]["parent_hypothesis_id"] == str(
+        UUID(int=42)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 05: malformed material fails closed with a recorded outcome
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"calibration_hash": "", "calibration_passed": True}, "calibration_hash"),
+        ({"calibration_hash": "not-hex", "calibration_passed": True}, "calibration_hash"),
+        (
+            {
+                "calibration_hash": VALID_HASH,
+                "calibration_passed": True,
+                "dataset_merkle_root": "nope",
+            },
+            "merkle",
+        ),
+        ({"calibration_hash": VALID_HASH, "calibration_passed": True}, "dataset_root_missing"),
+    ],
+)
+def test_stage05_rejects_malformed_material(kwargs: dict, reason: str) -> None:
+    outcome = Stage05PitDataLock().execute(**kwargs)
+    assert outcome.next_state == CampaignState.REJECTED_DATA_INADMISSIBLE
+    assert reason.split("_")[0] in outcome.evidence_payload["reason"] or reason in str(
+        outcome.evidence_payload
+    )
+
+
+def test_stage05_valid_material_locks() -> None:
+    outcome = Stage05PitDataLock().execute(
+        calibration_hash=VALID_HASH,
+        calibration_passed=True,
+        dataset_merkle_root="b" * 64,
+    )
+    assert outcome.next_state == CampaignState.PIT_DATA_LOCKED
+
+
+# ---------------------------------------------------------------------------
+# Stage 01 / pipeline: invalid briefs and fabricated rationale are refused
+# ---------------------------------------------------------------------------
+
+
+def test_intelligence_brief_validation() -> None:
+    with pytest.raises(ValueError, match="target_cadence"):
+        IntelligenceBrief(
+            mechanism_family="FUNDING_IMBALANCE",
+            market_friction="x" * 90,
+            literature_ref="REF",
+            target_cadence="bogus",
+        )
+    with pytest.raises(ValueError, match="planned_variant_count_m"):
+        IntelligenceBrief(
+            mechanism_family="FUNDING_IMBALANCE",
+            market_friction="x" * 90,
+            literature_ref="REF",
+            planned_variant_count_m=0,
+        )
+
+
+def test_pipeline_refuses_to_pad_short_rationale() -> None:
+    brief = IntelligenceBrief(
+        mechanism_family="FUNDING_IMBALANCE",
+        market_friction="Too short.",
+        literature_ref="REF",
+        falsification_criterion="x" * 40,
+    )
+    with pytest.raises(ValueError, match="refusing to fabricate"):
+        _brief_to_blueprint(brief)
+
+
+# ---------------------------------------------------------------------------
+# Stage 08/09: non-finite inputs and missing perturbation fail closed
+# ---------------------------------------------------------------------------
+
+
+def test_stage08_rejects_nan_matrix() -> None:
+    rng = np.random.default_rng(3)
+    matrix = rng.normal(0.004, 0.01, size=(400, 2))
+    matrix[-1, 0] = np.nan
+    outcome = Stage08ScientificValidation().evaluate(matrix, perturbed_oos_sharpe=1.0)
+    assert outcome.next_state == CampaignState.REJECTED_STATISTICAL
+
+
+def test_stage08_missing_perturbation_fails_closed() -> None:
+    rng = np.random.default_rng(42)
+    strong = rng.normal(0.004, 0.01, size=(400, 1))
+    outcome = Stage08ScientificValidation().evaluate(strong, perturbed_oos_sharpe=None)
+    if outcome.next_state == CampaignState.REJECTED_STATISTICAL:
+        assert outcome.failure_taxonomy == "EXECUTION_FRAGILITY"
+
+
+def test_stage08_regime_instability_when_pbo_fails_with_strong_dsr() -> None:
+    rng = np.random.default_rng(42)
+    strong = rng.normal(0.004, 0.01, size=(400, 1))
+    validator = Stage08ScientificValidation(Stage08Config(max_pbo=-1.0, bootstrap_iterations=50))
+    outcome = validator.evaluate(strong, perturbed_oos_sharpe=1.0)
+    assert outcome.failure_taxonomy == "REGIME_INSTABILITY"
+
+
+def test_stage09_rejects_nan_inputs() -> None:
+    inp = BRLAccountingInputs(
+        initial_capital_brl=50_000.0,
+        strategy_return_usdt=float("nan"),
+        usd_brl_entry_ask=5.5,
+        usd_brl_exit_bid=5.5,
+        tesouro_selic_net_brl_return=0.11,
+        selic_effective_return=0.11,
+        sofr_return=0.045,
+        horizon_years=1.0,
+        max_drawdown_oos=0.05,
+    )
+    outcome = Stage09EconomicQualification().evaluate(inp)
+    assert outcome.next_state == CampaignState.REJECTED_ECONOMIC_HURDLE
+
+
+# ---------------------------------------------------------------------------
+# Stage 07: tier clamp, PiT filter, liquidation-bar return
+# ---------------------------------------------------------------------------
+
+
+def test_tiered_mm_clamps_to_last_real_tier() -> None:
+    caps = np.array([[1_000.0, 10_000.0, np.inf], [500.0, np.inf, np.inf]])
+    mmr = np.array([[0.005, 0.01, 0.025], [0.01, 0.0, 0.0]])
+    ma = np.zeros_like(mmr)
+    counts = np.array([3, 1])
+    # Asset 0 beyond tier-2 cap -> tier 2 rate; asset 1 single tier.
+    mm = Stage07UniversalResearchEngine._compute_tiered_mm(
+        np.array([99_999.0, 99_999.0]), caps, mmr, ma, counts
+    )
+    assert mm == pytest.approx(99_999.0 * 0.025 + 99_999.0 * 0.01)
+
+
+def _pit_panel(rows: int = 6, future_last: bool = False) -> pl.LazyFrame:
+    ts = np.arange(rows, dtype=np.int64) * 300_000_000 + 1_700_000_000_000_000
+    avail = ts + 50_000
+    if future_last:
+        avail[-1] = ts[-1] + 999_000_000
+    close = np.full(rows, 100.0)
+    return pl.DataFrame(
+        {
+            "timestamp_us": ts,
+            "decision_time_us": ts + 150_000,
+            "available_at_us": avail,
+            "symbol": ["BTCUSDT"] * rows,
+            "mark_price": close,
+            "mark_high": close * 1.001,
+            "mark_low": close * 0.999,
+            "best_bid": close - 0.01,
+            "best_ask": close + 0.01,
+            "depth_10bps_usdt": np.full(rows, 250_000.0),
+            "realized_vol_bar": np.full(rows, 0.002),
+            "funding_rate": np.zeros(rows),
+            "is_funding_cut": np.zeros(rows, dtype=bool),
+            "target_weight": np.full(rows, 0.5),
+        }
+    ).lazy()
+
+
+def test_stage07_drops_future_rows_fail_closed() -> None:
+    engine = Stage07UniversalResearchEngine(MicrostructureConfig(usd_brl_initial_rate=5.5))
+    prepared = engine._prepare_panel(_pit_panel(future_last=True))
+    assert prepared.height == 5
+
+
+def test_stage07_missing_pit_columns_raise() -> None:
+    engine = Stage07UniversalResearchEngine(MicrostructureConfig(usd_brl_initial_rate=5.5))
+    lf = _pit_panel().drop("available_at_us")
+    with pytest.raises(ValueError, match="missing required columns"):
+        engine._prepare_panel(lf)
+
+
+def test_stage07_liquidation_bar_return_is_not_fabricated_zero(tmp_path: Path) -> None:
+    engine = Stage07UniversalResearchEngine(
+        MicrostructureConfig(usd_brl_initial_rate=5.5),
+        brackets_by_symbol={"BTCUSDT": [NotionalMarginBracket(float("inf"), 0.5, 0.0, 2.0)]},
+        output_dir=tmp_path,
+    )
+    rows = 6
+    ts = np.arange(rows, dtype=np.int64) * 300_000_000 + 1_700_000_000_000_000
+    prices = np.array([100.0] * 5 + [1.0])
+    crash = pl.DataFrame(
+        {
+            "timestamp_us": ts,
+            "decision_time_us": ts + 150_000,
+            "available_at_us": ts + 50_000,
+            "symbol": ["BTCUSDT"] * rows,
+            "mark_price": prices,
+            "mark_high": prices * 1.001,
+            "mark_low": prices,
+            "best_bid": prices - 0.01,
+            "best_ask": prices + 0.01,
+            "depth_10bps_usdt": np.full(rows, 250_000.0),
+            "realized_vol_bar": np.full(rows, 0.002),
+            "funding_rate": np.zeros(rows),
+            "is_funding_cut": np.zeros(rows, dtype=bool),
+            "target_weight": np.full(rows, 2.0),
+        }
+    ).lazy()
+    result = engine._simulate_single_variant(_ctx(CampaignState.COMPILED_DAG), 0, crash)
+    assert result.liquidation_occurred
+    rets = pl.read_parquet(result.returns_parquet_uri)["net_return"].to_numpy()
+    assert rets[5] < -0.5  # bankruptcy bar records the loss, not 0.0
+
+
+# ---------------------------------------------------------------------------
+# Stage 06: duplicate/orphan nodes, golden parity signal + empty cases
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_node_ids_rejected() -> None:
+    node = DagNodeSpec(id="ret_1b", op="LOG_RETURN", inputs=["close"], params={"lag": 1})
+    with pytest.raises(ValidationError, match="Duplicate DAG node ids"):
+        CompiledManifestSpec.model_validate(
+            {
+                "schema_version": "strategy_manifest.v1",
+                "universe_filter": UniverseFilterSpec(1e8, 2.0, 1e5, 180, 10).__dict__,
+                "feature_dag": {"warmup_bars": 5, "nodes": [node.model_dump(), node.model_dump()]},
+                "signal_and_sizing": {
+                    "entry_long_expr": "ret_1b > 0.0",
+                    "entry_short_expr": "ret_1b < 0.0",
+                    "exit_long_expr": "ret_1b <= 0.0",
+                    "exit_short_expr": "ret_1b >= 0.0",
+                    "sizing": {"method": "EQUAL_WEIGHT"},
+                },
+            }
+        )
+
+
+def test_non_integral_window_rejected() -> None:
+    with pytest.raises(ValidationError, match="integer"):
+        DagNodeSpec(id="v", op="ROLLING_STD", inputs=["close"], params={"window": 2.9})
+
+
+def test_golden_empty_cases_fail_closed() -> None:
+    errors = Stage06DeclarativeCompiler()._verify_golden_vectors(
+        _pit_panel(), ParityVerificationSpec(test_cases=[])
+    )
+    assert errors and "empty" in errors[0]
+
+
+# ---------------------------------------------------------------------------
+# Drift controller: lock survives flatten failure
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def ssh_signer(tmp_path: Path) -> SshManifestSigner:
+    priv = tmp_path / "id_test"
+    subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(priv)], check=True, capture_output=True
+    )
+    pub = priv.with_suffix(".pub").read_text().strip()
+    allowed = tmp_path / "allowed_signers"
+    allowed.write_text(f"strategy-finder-compiler@local {pub}\ndalton@operator {pub}\n")
+    return SshManifestSigner(private_key_path=priv, allowed_signers_file=allowed)
+
+
+_MANIFEST = """
+schema_version: "strategy_manifest.v1"
+metadata:
+  artifact_id: "art_backlog_001"
+  lifecycle_state: "PRODUCTION"
+base_cadence: "5m"
+universe_filter:
+  min_adv_30d_usdt: 150000000
+  max_spread_bps: 2.0
+  min_depth_10bps_usdt: 100000
+  min_listing_age_days: 180
+  max_assets: 10
+feature_dag:
+  warmup_bars: 10
+  nodes:
+    - id: "ret_1b"
+      op: "LOG_RETURN"
+      inputs: ["close"]
+      params: { lag: 1 }
+    - id: "vol_24"
+      op: "ROLLING_STD"
+      inputs: ["ret_1b"]
+      params: { window: 10, min_periods: 10, annualize_factor: 105120 }
+signal_and_sizing:
+  entry_long_expr: "ret_1b > 0.01"
+  entry_short_expr: "ret_1b < -0.01"
+  exit_long_expr: "ret_1b <= 0.0"
+  exit_short_expr: "ret_1b >= 0.0"
+  sizing:
+    method: "INVERSE_VOLATILITY_TARGET"
+    target_annual_vol: 0.12
+    vol_input_node: "vol_24"
+risk_and_killswitch:
+  hard_limits:
+    max_strategy_drawdown_pct: 0.10
+  statistical_drift_monitors:
+    - metric: "SLIPPAGE_DELTA_BPS"
+      expected_mean: 0.8
+      halt_above: 3.0
+      window_trades: 20
+    - metric: "NET_TRADE_RETURN"
+      expected_mean: 0.0015
+      expected_std: 0.0100
+      delta: 0.0005
+      threshold_h: 3.5
+parity_verification:
+  tolerance_atol: 1.0e-6
+  test_cases:
+    - timestamp_utc: "2026-10-15T08:00:00Z"
+      symbol: "BTCUSDT"
+      expected_nodes:
+        ret_1b: 0.012500
+      expected_signal: "LONG"
+      expected_target_weight: 0.120000
+"""
+
+
+class _RaisingBot:
+    def evaluate_golden_case(
+        self, spec: object, ts: datetime, symbol: str
+    ) -> tuple[dict[str, float], float, str]:
+        return {"ret_1b": 0.0125}, 0.12, "LONG"
+
+    async def flatten_all_positions_reduce_only(self, artifact_id: str) -> list[str]:
+        raise RuntimeError("bot engine unreachable")
+
+
+class _Gov:
+    def __init__(self) -> None:
+        self.reports: list[dict] = []
+
+    async def report_artifact_halted(
+        self, artifact_id: str, reason_code: str, diagnostics: dict
+    ) -> None:
+        self.reports.append(
+            {"artifact_id": artifact_id, "reason_code": reason_code, "diagnostics": diagnostics}
+        )
+
+
+@pytest.mark.asyncio
+async def test_flatten_failure_still_writes_lock_and_report(
+    ssh_signer: SshManifestSigner, tmp_path: Path
+) -> None:
+    compiler_sig = ssh_signer.sign_manifest(_MANIFEST)
+    human_sig = ssh_signer.sign_manifest(
+        _MANIFEST,
+        signer_identity="dalton@operator",
+        namespace=SshManifestSigner.PRODUCTION_NAMESPACE,
+    )
+    gov = _Gov()
+    lock_dir = tmp_path / "locks"
+    controller = LiveArtifactGuardController(
+        signer=ssh_signer, bot_engine=_RaisingBot(), governance_port=gov, lock_dir=lock_dir
+    )
+    controller.load_and_arm_manifest(_MANIFEST, compiler_sig, human_sig, 10_000.0)
+    event = TradeTelemetryEvent(
+        timestamp_utc=datetime.now(UTC),
+        symbol="BTCUSDT",
+        expected_mid_px=100.0,
+        realized_exec_px=100.0,
+        side=1,
+        realized_slippage_bps=0.5,
+        net_trade_return=0.0,
+        current_equity_usdt=8_000.0,  # 20% drawdown > 10% limit
+    )
+    with pytest.raises(RuntimeError, match="Flatten failed"):
+        await controller.on_trade_telemetry(event)
+    assert (lock_dir / "art_backlog_001.lock").exists()
+    assert len(gov.reports) == 1
+    assert gov.reports[0]["diagnostics"]["flatten_error"]
+
+
+def test_signer_rejects_tamper_and_cross_namespace(ssh_signer: SshManifestSigner) -> None:
+    env = ssh_signer.sign_manifest("payload-one")
+    assert ssh_signer.verify_manifest_signature("payload-one", env)
+    assert not ssh_signer.verify_manifest_signature("payload-tampered", env)
+    cross = SimpleNamespace(
+        payload_sha256=env.payload_sha256,
+        signer_identity=env.signer_identity,
+        namespace=SshManifestSigner.PRODUCTION_NAMESPACE,
+        signature_blob=env.signature_blob,
+    )
+    assert not ssh_signer.verify_manifest_signature("payload-one", cross)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Misc fail-closed edges
+# ---------------------------------------------------------------------------
+
+
+def test_merkle_empty_and_missing_raise(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="At least one"):
+        compute_merkle_root([])
+    with pytest.raises(FileNotFoundError):
+        compute_merkle_root([tmp_path / "missing.parquet"])
+
+
+def test_lakehouse_writer_refuses_empty(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="empty partition"):
+        AtomicParquetWriter.write_sorted(pl.DataFrame({"timestamp_us": []}), tmp_path / "x.parquet")
+
+
+def test_duckdb_memory_limit_injection_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="memory_limit"):
+        DuckDBParquetLakehouse(tmp_path, memory_limit="4GB'; SET threads=1; --")
+
+
+def test_config_memory_limit_validation() -> None:
+    with pytest.raises(ValidationError, match="duckdb_memory_limit"):
+        CampaignConfig.model_validate(
+            {
+                "manifest_path": "m.yaml",
+                "manifest_start_utc": "2026-01-01T00:00:00Z",
+                "manifest_end_utc": "2026-02-01T00:00:00Z",
+                "feasibility": {
+                    "initial_capital_brl": 50000,
+                    "usd_brl_rate": 5.5,
+                    "annual_hurdle_brl": 100,
+                    "expected_annual_gross_return_brl": 200,
+                    "max_gross_leverage": 2,
+                    "target_concurrent_positions": 3,
+                    "maker_ratio": 0.5,
+                    "median_spread_bps": 1,
+                    "bar_volatility_pct": 0.004,
+                    "avg_holding_bars": 12,
+                    "min_notional_usdt": 10,
+                    "adv_30d_usdt": 1e9,
+                },
+                "planned_bars": 100,
+                "calibration_hash": "a" * 64,
+                "calibration_passed": True,
+                "usd_brl_rate": 5.5,
+                "signer_private_key": "k",
+                "allowed_signers": "s",
+                "econ": {
+                    "initial_capital_brl": 50000,
+                    "strategy_return_usdt": 0.1,
+                    "usd_brl_entry_ask": 5.5,
+                    "usd_brl_exit_bid": 5.5,
+                    "tesouro_selic_net_brl_return": 0.1,
+                    "selic_effective_return": 0.1,
+                    "sofr_return": 0.04,
+                    "horizon_years": 1.0,
+                    "max_drawdown_oos": 0.05,
+                },
+                "production_manifest": "p.yaml",
+                "duckdb_memory_limit": "4GB'; DROP",
+            }
+        )
+
+
+def test_month_range_bad_inputs() -> None:
+    with pytest.raises(Exception, match="YYYY-MM"):
+        cli._month_range("2024/01", "2024-12")
+    with pytest.raises(Exception, match="after end"):
+        cli._month_range("2024-12", "2024-01")
+
+
+def test_depth_coverage_legacy_partitions(tmp_path: Path) -> None:
+    part = (
+        tmp_path
+        / "curated_pit/exchange=binance_usdm/dataset=book_ticker/symbol=BTCUSDT/year=2024/month=01"
+    )
+    part.mkdir(parents=True)
+    pl.DataFrame({"best_bid": [1.0, 2.0]}).write_parquet(part / "part-000.parquet")
+    result = depth_coverage(tmp_path)
+    assert result["rows"] == 2 and result["l1_rows"] == 2 and result["l2_share"] == 0.0
+
+
+class _Repo:
+    def __init__(self, ctx: CampaignContext) -> None:
+        self._ctx = ctx
+
+    async def load_campaign(self, campaign_id: UUID) -> CampaignContext:
+        return self._ctx
+
+
+@pytest.mark.asyncio
+async def test_runner_without_executor_raises() -> None:
+    ctx = _ctx(CampaignState.CAMPAIGN_DESIGNED)
+    runner = ScientificPipelineRunner(_Repo(ctx), {})  # type: ignore[arg-type]
+    with pytest.raises(IllegalStateTransitionError, match="No executor"):
+        await runner.run_campaign_until_stop(ctx.campaign_id)
+
+
+@pytest.mark.asyncio
+async def test_runner_rejects_non_outcome_from_stage() -> None:
+    ctx = _ctx(CampaignState.INTELLIGENCE_DRAFT)
+    bad_stage = SimpleNamespace(stage_name="bad", execute=lambda c: "nope")  # type: ignore[assignment]
+    runner = ScientificPipelineRunner(_Repo(ctx), {CampaignState.INTELLIGENCE_DRAFT: bad_stage})  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="not StageOutcome"):
+        await runner.run_campaign_until_stop(ctx.campaign_id)

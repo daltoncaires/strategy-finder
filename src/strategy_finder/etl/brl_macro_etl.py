@@ -93,9 +93,9 @@ class BrazilianMacroBenchmarkETL:
                 (pl.col("pu_venda_manha") / pl.lit(pu0) - 1.0).alias("gross_mtm_return"),
             )
             .with_columns(
-                ((1.0 + 0.0020) ** (pl.col("elapsed_days") / 365.25) - 1.0).alias(
-                    "b3_custody_drag"
-                ),
+                # Single custody source of truth: linear 0.20% p.a. pro-rata,
+                # identical to compute_tesouro_selic_net_return (tested helper).
+                (0.0020 * (pl.col("elapsed_days") / 365.25)).alias("b3_custody_drag"),
                 pl.when(pl.col("elapsed_days") <= 180)
                 .then(0.225)
                 .when(pl.col("elapsed_days") <= 360)
@@ -107,28 +107,18 @@ class BrazilianMacroBenchmarkETL:
             )
             .with_columns(
                 (
-                    (pl.col("gross_mtm_return") - pl.col("b3_custody_drag")).clip(
-                        lower_bound=0.0
-                    )
+                    (pl.col("gross_mtm_return") - pl.col("b3_custody_drag")).clip(lower_bound=0.0)
                     * pl.col("ir_tax_rate")
                 ).alias("ir_tax_drag")
             )
             .with_columns(
                 (
-                    pl.col("gross_mtm_return")
-                    - pl.col("b3_custody_drag")
-                    - pl.col("ir_tax_drag")
+                    pl.col("gross_mtm_return") - pl.col("b3_custody_drag") - pl.col("ir_tax_drag")
                 ).alias("tesouro_selic_net_brl_cum_return"),
-                (
-                    pl.col("date_ref").cast(pl.Datetime("us", "UTC"))
-                    + pl.duration(hours=13)
-                )
+                (pl.col("date_ref").cast(pl.Datetime("us", "UTC")) + pl.duration(hours=13))
                 .dt.epoch("us")
                 .alias("timestamp_us"),
-                (
-                    pl.col("date_ref").cast(pl.Datetime("us", "UTC"))
-                    + pl.duration(hours=13, minutes=5)
-                )
+                (pl.col("date_ref").cast(pl.Datetime("us", "UTC")) + pl.duration(hours=21))
                 .dt.epoch("us")
                 .alias("available_at_us"),
             )
@@ -140,8 +130,43 @@ class BrazilianMacroBenchmarkETL:
             clean = part.drop("_year")
             target = self.root / f"dataset=TESOURO_SELIC_NET_BRL/year={yr:04d}" / "rates.parquet"
             sha = AtomicParquetWriter.write_sorted(clean, target)
-            hashes[str(yr)] = sha
-            logger.info("brl_macro_partition_written", year=yr, sha256=sha[:12])
+            hashes[f"TESOURO_SELIC_NET_BRL:{yr:04d}"] = sha
+            logger.info(
+                "brl_macro_partition_written",
+                dataset="TESOURO_SELIC_NET_BRL",
+                year=yr,
+                sha256=sha[:12],
+            )
+
+        # Separate PiT series with their own availability rules (docs/10 §1):
+        # SGS 11 effective rate is known at 21:00 UTC of D; the SGS 432 target
+        # is decided the night of D-1 and effective at 00:00 UTC of D.  The
+        # joined TESOURO row above therefore stamps available_at_us = 21:00
+        # (the latest component), never the 13:00 PU time alone.
+        for dataset, frame_src, _value_col, avail_hours in (
+            ("SELIC_EFFECTIVE_BRL", sgs_11, "selic_effective_daily_pct", 21),
+            ("SELIC_TARGET_BRL", sgs_432, "selic_target_annual_pct", 0),
+        ):
+            if frame_src.is_empty():
+                continue
+            series = frame_src.with_columns(
+                pl.col("date_ref")
+                .cast(pl.Datetime("us", "UTC"))
+                .dt.epoch("us")
+                .alias("timestamp_us"),
+                (pl.col("date_ref").cast(pl.Datetime("us", "UTC")) + pl.duration(hours=avail_hours))
+                .dt.epoch("us")
+                .alias("available_at_us"),
+                pl.col("date_ref").dt.year().alias("_year"),
+            ).sort("timestamp_us")
+            for (yr,), part in series.group_by(["_year"], maintain_order=True):
+                clean = part.drop("_year")
+                target = self.root / f"dataset={dataset}/year={yr:04d}" / "rates.parquet"
+                sha = AtomicParquetWriter.write_sorted(clean, target)
+                hashes[f"{dataset}:{yr:04d}"] = sha
+                logger.info(
+                    "brl_macro_partition_written", dataset=dataset, year=yr, sha256=sha[:12]
+                )
         return hashes
 
     async def _fetch_bcb_sgs_series(

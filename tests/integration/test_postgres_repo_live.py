@@ -30,9 +30,7 @@ from strategy_finder.adapters.postgres_repo import PostgresGovernanceRepository
 from strategy_finder.domain.state_machine import CampaignState, StageOutcome
 
 DB_URL = os.environ.get("STRATEGY_FINDER_TEST_DB_URL")
-pytestmark = pytest.mark.skipif(
-    not DB_URL, reason="STRATEGY_FINDER_TEST_DB_URL is not configured"
-)
+pytestmark = pytest.mark.skipif(not DB_URL, reason="STRATEGY_FINDER_TEST_DB_URL is not configured")
 
 
 def _upgrade_schema(url: str) -> None:
@@ -103,14 +101,18 @@ async def test_simulation_variants_and_shadow_admission_roundtrip() -> None:
         )
         async with engine.connect() as conn:
             indexes = (
-                await conn.execute(
-                    text(
-                        "SELECT variant_index FROM simulation_runs "
-                        "WHERE campaign_id = :cid ORDER BY variant_index"
-                    ),
-                    {"cid": campaign_id},
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT variant_index FROM simulation_runs "
+                            "WHERE campaign_id = :cid ORDER BY variant_index"
+                        ),
+                        {"cid": campaign_id},
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         assert indexes == [0, 1]
 
         campaign_id = await _seed_campaign(engine, CampaignState.ECONOMICALLY_QUALIFIED)
@@ -132,14 +134,18 @@ async def test_simulation_variants_and_shadow_admission_roundtrip() -> None:
         )
         async with engine.connect() as conn:
             stages = (
-                await conn.execute(
-                    text(
-                        "SELECT deployment_stage FROM admitted_strategies "
-                        "WHERE campaign_id = :cid"
-                    ),
-                    {"cid": campaign_id},
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT deployment_stage FROM admitted_strategies "
+                            "WHERE campaign_id = :cid"
+                        ),
+                        {"cid": campaign_id},
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         assert stages == ["SHADOW_INCUBATION"]
     finally:
         await engine.dispose()
@@ -229,8 +235,8 @@ async def test_update_evoi_priors_seeds_defaults_when_absent() -> None:
         record = (await repo.fetch_all_priors())[family]
         assert record.alpha_successes == pytest.approx(2.0)
         assert record.beta_failures == pytest.approx(4.0)
-        assert record.mean_compute_cost_sec == pytest.approx(60.0)
-        assert record.mean_expected_delta_r == pytest.approx(0.067)
+        assert record.mean_compute_cost_sec == pytest.approx(120.0)
+        assert record.mean_expected_delta_r == pytest.approx(0.075)
     finally:
         await engine.dispose()
 
@@ -314,8 +320,7 @@ async def test_register_ranked_hypotheses_upserts_and_exposes_signature() -> Non
         assert await repo.register_ranked_hypotheses([record]) == 1
         signatures = await repo.fetch_existing_signatures()
         assert any(
-            s["code"] == code and s["mechanism_family"] == "BASIS_CONVERGENCE"
-            for s in signatures
+            s["code"] == code and s["mechanism_family"] == "BASIS_CONVERGENCE" for s in signatures
         )
 
         record["evoi_priority_score"] = 9.0
@@ -367,10 +372,10 @@ async def test_commit_stage_persists_statistical_validation() -> None:
             StageOutcome(
                 next_state=CampaignState.STATISTICALLY_VALIDATED,
                 evidence_payload={
-                    "dsr": 0.9,
+                    "dsr": 0.97,
                     "pbo": 0.1,
-                    "median_oos_sharpe": 0.5,
-                    "bootstrap_pvalue": 0.01,
+                    "median_oos_sharpe": 0.9,
+                    "bootstrap_pvalue": 0.001,
                 },
             ),
             actor="test",
@@ -385,7 +390,7 @@ async def test_commit_stage_persists_statistical_validation() -> None:
                     {"c": campaign_id},
                 )
             ).one()
-        assert float(row[0]) == pytest.approx(0.9)
+        assert float(row[0]) == pytest.approx(0.97)
         assert float(row[1]) == pytest.approx(0.1)
         assert row[2] is True
     finally:
@@ -481,10 +486,7 @@ async def test_register_admitted_strategy_then_halt_retires_campaign() -> None:
         async with engine.connect() as conn:
             stage = (
                 await conn.execute(
-                    text(
-                        "SELECT deployment_stage FROM admitted_strategies "
-                        "WHERE artifact_id = :a"
-                    ),
+                    text("SELECT deployment_stage FROM admitted_strategies WHERE artifact_id = :a"),
                     {"a": artifact_id},
                 )
             ).scalar_one()
@@ -509,9 +511,7 @@ async def test_report_artifact_halted_unknown_artifact_is_noop() -> None:
     await asyncio.to_thread(_upgrade_schema, DB_URL)
     engine, repo = _new_repo()
     try:
-        result = await repo.report_artifact_halted(
-            f"art_missing_{uuid4().hex}", "drift", {}
-        )
+        result = await repo.report_artifact_halted(f"art_missing_{uuid4().hex}", "drift", {})
         assert result is None
     finally:
         await engine.dispose()
@@ -620,9 +620,7 @@ async def test_pit_snapshot_persisted_when_data_locked() -> None:
             ).one()
             linked = (
                 await conn.execute(
-                    text(
-                        "SELECT snapshot_id FROM research_campaigns WHERE campaign_id = :cid"
-                    ),
+                    text("SELECT snapshot_id FROM research_campaigns WHERE campaign_id = :cid"),
                     {"cid": campaign_id},
                 )
             ).scalar_one()

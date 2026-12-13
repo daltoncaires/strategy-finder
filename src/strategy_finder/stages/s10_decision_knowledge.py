@@ -13,6 +13,7 @@ from strategy_finder.domain.state_machine import (
     StageOutcome,
 )
 from strategy_finder.domain.taxonomy import FailureTaxonomy
+from strategy_finder.stages.s06_declarative_compiler import CompiledManifestSpec
 
 
 class ManifestBuilderPort(Protocol):
@@ -47,6 +48,20 @@ class Stage10DecisionKnowledge:
             raise RuntimeError("Stage 10 requires a manifest builder and an SSH signer.")
 
         manifest_yaml = await self._builder.build_manifest_yaml(ctx)
+        # Contract validation before any signature is emitted (docs/02 §7):
+        # the compiler spec (DAG, sizing, parity cases) must parse from the
+        # exact artifact layout being signed — both flattened and
+        # StrategyManifest v1 shapes are accepted via from_manifest().
+        document = yaml.safe_load(manifest_yaml)
+        if not isinstance(document, dict):
+            raise ValueError("Built manifest YAML must be a mapping.")
+        spec = CompiledManifestSpec.from_manifest(document)
+        if not spec.parity_verification.test_cases:
+            raise ValueError(
+                "Manifest parity_verification.test_cases must contain at least "
+                "one golden case before signing (fail-closed)."
+            )
+        artifact_id = self._artifact_id(manifest_yaml, ctx)
         envelope = self._signer.sign_manifest(
             manifest_yaml,
             signer_identity=self._identity,
@@ -59,7 +74,7 @@ class Stage10DecisionKnowledge:
             next_state=CampaignState.ADMITTED_SHADOW,
             failure_taxonomy=FailureTaxonomy.NONE,
             evidence_payload={
-                "artifact_id": self._artifact_id(manifest_yaml, ctx),
+                "artifact_id": artifact_id,
                 "manifest_sha256": envelope.payload_sha256,
                 "manifest_yaml": manifest_yaml,
                 "signer_identity": envelope.signer_identity,
@@ -72,17 +87,12 @@ class Stage10DecisionKnowledge:
     def _artifact_id(manifest_yaml: str, ctx: CampaignContext) -> str:
         try:
             document = yaml.safe_load(manifest_yaml) or {}
-            artifact_id = document.get("metadata", {}).get("artifact_id")
-        except (yaml.YAMLError, AttributeError):
-            artifact_id = None
-        return str(artifact_id) if artifact_id else f"art_{ctx.campaign_id.hex[:32]}"
-
-    def admit(self, manifest_sha256: str, compiler_signature_valid: bool) -> StageOutcome:
-        """Pure admission check retained for callers that already signed the manifest."""
-        if not compiler_signature_valid:
-            raise PermissionError("Compiler SSH signature invalid; cannot admit to SHADOW")
-        return StageOutcome(
-            next_state=CampaignState.ADMITTED_SHADOW,
-            failure_taxonomy=FailureTaxonomy.NONE,
-            evidence_payload={"manifest_sha256": manifest_sha256},
-        )
+            artifact_id = (document.get("metadata") or {}).get("artifact_id")
+        except (yaml.YAMLError, AttributeError) as exc:
+            raise ValueError("Manifest YAML is malformed; cannot extract artifact_id.") from exc
+        if not artifact_id:
+            raise ValueError(
+                "Manifest metadata.artifact_id is required before signing; "
+                "refusing to fabricate an artifact id from the campaign id."
+            )
+        return str(artifact_id)

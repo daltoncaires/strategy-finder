@@ -47,8 +47,12 @@ def test_build_and_persist_writes_ptax_and_sofr(tmp_path: Path) -> None:
 
     assert set(hashes) == {"PTAX_USDBRL:2024", "SOFR:2024"}
     ptax_path = (
-        tmp_path / "curated_pit" / "macro_brl" / "dataset=PTAX_USDBRL"
-        / "year=2024" / "rates.parquet"
+        tmp_path
+        / "curated_pit"
+        / "macro_brl"
+        / "dataset=PTAX_USDBRL"
+        / "year=2024"
+        / "rates.parquet"
     )
     frame = pl.read_parquet(ptax_path)
     assert frame.height == 2
@@ -132,7 +136,9 @@ def test_load_macro_snapshot_combines_sources(tmp_path: Path) -> None:
     assert snapshot["usd_brl_entry_ask"] == pytest.approx(5.20)
     assert snapshot["usd_brl_exit_bid"] == pytest.approx(5.30)
     assert snapshot["tesouro_selic_net_brl_return"] == pytest.approx(0.001)
-    assert snapshot["sofr_return"] == pytest.approx(0.0531)
+    # Period return: one daily observation of 5.31% p.a. compounds ACT/365
+    # for one day — not the annualised rate itself.
+    assert snapshot["sofr_return"] == pytest.approx((1.0531) ** (1 / 365.0) - 1.0)
     assert snapshot["horizon_years"] == pytest.approx(1 / 365.25)
 
 

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from strategy_finder.orchestration.metrics import AlertThresholds
 from strategy_finder.stages.s01_economic_intelligence import IntelligenceBrief
@@ -124,6 +125,17 @@ class CampaignConfig(BaseModel):
     macro_lakehouse_root: str | None = None
     duckdb_memory_limit: str = "4GB"
     duckdb_threads: int = Field(default=4, ge=1)
+    duckdb_preserve_insertion_order: bool = False
+
+    @field_validator("duckdb_memory_limit")
+    @classmethod
+    def _validate_memory_limit(cls, v: str) -> str:
+        # The value is interpolated into a DuckDB SET statement, which cannot
+        # take bound parameters — restrict it to a plain size literal.
+        if not re.fullmatch(r"\d+(\.\d+)?\s?(KB|MB|GB|TB)", v.strip(), re.IGNORECASE):
+            raise ValueError(f"Invalid duckdb_memory_limit: {v!r} (expected e.g. '4GB')")
+        return v.strip()
+
     alert_stage_max_seconds: float = Field(default=900.0, gt=0.0)
     alert_max_failure_rate: float = Field(default=0.05, ge=0.0, le=1.0)
     alert_max_budget_exhaustions: int = Field(default=0, ge=0)

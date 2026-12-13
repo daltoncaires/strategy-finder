@@ -44,11 +44,13 @@ async def test_manifest_store_persists_compiled_panel(tmp_path: Path) -> None:
     )
     frame = pl.DataFrame({"timestamp_us": [2, 1], "symbol": ["BTCUSDT", "BTCUSDT"]})
 
-    path = await store.save_compiled_panel_cache("cid", frame.lazy())
+    path = await store.save_compiled_panel_cache(
+        "12345678-1234-5678-1234-567812345678", frame.lazy()
+    )
 
     written = Path(path)
     assert written.exists()
-    assert written.name == "cid_compiled.parquet"
+    assert written.name == "12345678-1234-5678-1234-567812345678_compiled.parquet"
     assert written.read_bytes()
 
 
@@ -78,17 +80,19 @@ def test_cache_panel_loader_reads_parquet(tmp_path: Path) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     frame = pl.DataFrame({"timestamp_us": [1, 2], "net_return": [0.1, 0.2]})
-    frame.write_parquet(cache_dir / "cid_compiled.parquet")
+    frame.write_parquet(cache_dir / "12345678-1234-5678-1234-567812345678_compiled.parquet")
 
     loader = CachePanelLoader(cache_dir)
-    loaded = loader.load_aligned_panel("cid", variant_index=0).collect()
+    loaded = loader.load_aligned_panel(
+        "12345678-1234-5678-1234-567812345678", variant_index=0
+    ).collect()
     assert loaded.equals(frame)
 
 
 def test_cache_panel_loader_missing_file_raises(tmp_path: Path) -> None:
     loader = CachePanelLoader(tmp_path)
     with pytest.raises(FileNotFoundError):
-        loader.load_aligned_panel("missing", variant_index=0)
+        loader.load_aligned_panel("12345678-1234-5678-1234-567812345678", variant_index=0)
 
 
 def test_utc_from_iso_accepts_zulu_suffix() -> None:

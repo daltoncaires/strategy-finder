@@ -31,20 +31,23 @@ logger = structlog.get_logger(__name__)
 
 
 # Pesos Bayesianos (delta_alpha, delta_beta) por desfecho científico
+# Espelha exatamente FAILURE_UPDATE_WEIGHTS em domain/taxonomy.py (fonte única, AGENTS.md §1.3).
 _BAYESIAN_UPDATE_WEIGHTS: dict[str, tuple[float, float]] = {
-    "NONE": (1.00, 0.00),                        # Aprovação completa -> evidência positiva integral
-    "COST_FRICTION_EXCEEDED": (0.00, 0.50),      # Fricção excessiva -> penalidade parcial (ajustável via holding/maker)
-    "INSUFFICIENT_CAPACITY": (0.00, 0.75),       # Baixa capacidade de livro
-    "PIT_DATA_UNAVAILABLE": (0.00, 0.15),        # Limitação de cobertura histórica
-    "MARGIN_LIQUIDATION": (0.00, 1.00),          # Risco de cauda/insolvência -> penalização integral
-    "LOW_DEFLATED_SHARPE": (0.00, 1.00),         # Ruído / multiplicidade -> penalização integral
-    "HIGH_OVERFITTING_PBO": (0.10, 0.60),        # Sinal com overfitting paramétrico
-    "REGIME_INSTABILITY": (0.15, 0.35),          # Sinal bruto existente mas dependente de regime
-    "BOOTSTRAP_NULL_NOT_REJECTED": (0.00, 1.00), # Não superou distribuição nula
-    "BELOW_SELIC_HURDLE": (0.05, 0.85),          # Positivo em USDT, mas inferior ao TESOURO_SELIC_NET_BRL + prêmio
-    "DRAWDOWN_LIMIT_BREACHED": (0.05, 0.80),     # Excedeu teto de 10% MaxDD
-    "LIVE_SLIPPAGE_DRIFT": (0.00, 0.90),         # Degradação na execução shadow/real
-    "COMPUTE_BUDGET_EXCEEDED": (0.00, 0.10),     # Inconclusivo por orçamento
+    "NONE": (1.00, 0.00),
+    "COST_FRICTION_EXCEEDED": (0.00, 0.50),
+    "INSUFFICIENT_CAPACITY": (0.00, 0.25),
+    "PIT_DATA_UNAVAILABLE": (0.00, 0.10),
+    "MARGIN_LIQUIDATION": (0.00, 0.75),
+    "LOW_DEFLATED_SHARPE": (0.00, 1.00),
+    "HIGH_OVERFITTING_PBO": (0.15, 0.35),
+    "REGIME_INSTABILITY": (0.15, 0.35),
+    "BOOTSTRAP_NULL_NOT_REJECTED": (0.00, 1.00),
+    "BELOW_SELIC_HURDLE": (0.10, 0.40),
+    "DRAWDOWN_LIMIT_BREACHED": (0.00, 0.50),
+    "LIVE_SLIPPAGE_DRIFT": (0.00, 0.50),
+    "COMPUTE_BUDGET_EXCEEDED": (0.00, 0.10),
+    "PARITY_VERIFICATION_FAILED": (0.00, 0.10),
+    "EXECUTION_FRAGILITY": (0.00, 0.50),
 }
 
 
@@ -473,7 +476,7 @@ class EvoIScorer:
         alpha = prior.alpha_successes if prior is not None else 1.0
         beta = prior.beta_failures if prior is not None else 4.0
         base_compute_sec = prior.mean_compute_cost_sec if prior is not None else 120.0
-        expected_delta_r = prior.mean_expected_delta_r if prior is not None else 0.080
+        expected_delta_r = prior.mean_expected_delta_r if prior is not None else 0.075
 
         total_pseudo = alpha + beta
         p_hat = alpha / total_pseudo

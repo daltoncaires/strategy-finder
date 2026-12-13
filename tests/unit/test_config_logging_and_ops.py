@@ -20,6 +20,12 @@ from strategy_finder.orchestration.config import (
 )
 from strategy_finder.orchestration.logging import configure_logging
 
+
+@pytest.fixture(autouse=True)
+def _db_env_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRATEGY_FINDER_DB_URL", "postgresql+asyncpg://x/y")
+
+
 runner = CliRunner()
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_CONFIG = REPO_ROOT / "examples" / "campaign.example.yaml"
@@ -183,8 +189,9 @@ def test_partition_exists_detects_part_file(tmp_path: Path) -> None:
 class _BackfillETL:
     calls: list[tuple[str, int, int]] = []
 
-    def __init__(self, lakehouse: Path, l2_depth_source: object = None,
-                 liquidation_source: object = None) -> None:
+    def __init__(
+        self, lakehouse: Path, l2_depth_source: object = None, liquidation_source: object = None
+    ) -> None:
         self.lakehouse = lakehouse
 
     async def ingest_month(self, symbol: str, year: int, month: int) -> list[object]:
@@ -313,9 +320,7 @@ def test_ingest_exchange_info_prints_summary(
     assert json.loads(result.stdout)["snapshot_date"] == "2026-01-01"
 
 
-def test_depth_coverage_prints_share(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_depth_coverage_prints_share(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import strategy_finder.etl.book_depth as depth_mod
 
     monkeypatch.setattr(
@@ -343,8 +348,7 @@ def test_etl_fx_prints_hashes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
 
     result = runner.invoke(
         cli.app,
-        ["etl-fx", "--start", "2026-01-01", "--end", "2026-01-31",
-         "--lakehouse", str(tmp_path)],
+        ["etl-fx", "--start", "2026-01-01", "--end", "2026-01-31", "--lakehouse", str(tmp_path)],
     )
     assert result.exit_code == 0
     assert "PTAX_USDBRL" in result.stdout
@@ -364,9 +368,7 @@ class _QueueRepo:
 class _QueueRunner:
     seen: list[UUID] = []
 
-    def __init__(
-        self, repo: object, registry: object, metrics: object = None
-    ) -> None:
+    def __init__(self, repo: object, registry: object, metrics: object = None) -> None:
         pass
 
     async def run_campaign_until_stop(self, campaign_id: UUID) -> object:
@@ -400,8 +402,15 @@ def test_run_queue_drains_runnable_campaigns(
 
     result = runner.invoke(
         cli.app,
-        ["run-queue", "--config", str(tmp_path / "c.yaml"), "--iterations", "2",
-         "--sleep-seconds", "0"],
+        [
+            "run-queue",
+            "--config",
+            str(tmp_path / "c.yaml"),
+            "--iterations",
+            "2",
+            "--sleep-seconds",
+            "0",
+        ],
     )
     assert result.exit_code == 0
     assert _QueueRunner.seen == ids
@@ -416,9 +425,7 @@ def test_create_campaign_prints_uuid(monkeypatch: pytest.MonkeyPatch) -> None:
             assert code == "FUNDING_IMBALANCE_5M"
             return campaign_id
 
-    monkeypatch.setattr(
-        cli, "_make_repo", lambda url: (_CreateRepo(), _DisposingEngine())
-    )
+    monkeypatch.setattr(cli, "_make_repo", lambda url: (_CreateRepo(), _DisposingEngine()))
 
     result = runner.invoke(
         cli.app,
@@ -446,9 +453,7 @@ def test_discover_hypotheses_prints_evidence(
         lambda deps: {CampaignState.INTELLIGENCE_DRAFT: _Stage()},
     )
 
-    result = runner.invoke(
-        cli.app, ["discover-hypotheses", "--config", str(tmp_path / "c.yaml")]
-    )
+    result = runner.invoke(cli.app, ["discover-hypotheses", "--config", str(tmp_path / "c.yaml")])
     assert result.exit_code == 0
     assert json.loads(result.stdout)["hypotheses_persisted"] == 2
 
@@ -471,9 +476,7 @@ def test_calibrate_forwards_usd_brl_and_skips_registration(
             self, panel: object, specs: object, trials_per_regime: int
         ) -> SimpleNamespace:
             captured["trials"] = trials_per_regime
-            return SimpleNamespace(
-                calibration_hash="a" * 64, overall_passed=True, regimes=[]
-            )
+            return SimpleNamespace(calibration_hash="a" * 64, overall_passed=True, regimes=[])
 
     monkeypatch.setattr(calib_mod, "SpikeAndRecoveryCalibrationSuite", _FakeSuite)
     monkeypatch.setattr(
@@ -491,11 +494,16 @@ def test_calibrate_forwards_usd_brl_and_skips_registration(
         cli.app,
         [
             "calibrate",
-            "--panel", str(panel),
-            "--manifest", str(manifest),
-            "--work-dir", str(tmp_path / "calib"),
-            "--trials", "3",
-            "--usd-brl", "5.42",
+            "--panel",
+            str(panel),
+            "--manifest",
+            str(manifest),
+            "--work-dir",
+            str(tmp_path / "calib"),
+            "--trials",
+            "3",
+            "--usd-brl",
+            "5.42",
             "--no-register",
         ],
     )
@@ -545,17 +553,21 @@ def test_run_queue_until_empty_drains_worker_loop(
         cli.app,
         [
             "run-queue",
-            "--config", str(tmp_path / "c.yaml"),
-            "--limit", "2",
+            "--config",
+            str(tmp_path / "c.yaml"),
+            "--limit",
+            "2",
             "--until-empty",
-            "--sleep-seconds", "0",
+            "--sleep-seconds",
+            "0",
         ],
     )
 
     assert result.exit_code == 0
     assert _QueueRunner.seen == ids
     assert len(json.loads(result.stdout)["campaigns"]) == 3
-    assert repo.iterations == 3
+    # Short final batch ends the drain without a trailing sleep+poll.
+    assert repo.iterations == 2
 
 
 def test_backfill_reports_incomplete_partitions(tmp_path: Path) -> None:
@@ -569,11 +581,16 @@ def test_backfill_reports_incomplete_partitions(tmp_path: Path) -> None:
         cli.app,
         [
             "etl-binance-backfill",
-            "--start", "2026-01",
-            "--end", "2026-01",
-            "--symbols", "BTCUSDT",
-            "--lakehouse", str(tmp_path),
-            "--min-coverage", "0.99",
+            "--start",
+            "2026-01",
+            "--end",
+            "2026-01",
+            "--symbols",
+            "BTCUSDT",
+            "--lakehouse",
+            str(tmp_path),
+            "--min-coverage",
+            "0.99",
         ],
     )
 

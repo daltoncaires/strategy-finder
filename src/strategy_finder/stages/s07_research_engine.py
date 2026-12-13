@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -40,6 +40,11 @@ class MicrostructureConfig:
     max_margin_utilization: float = 0.85
     insurance_clearance_fee: float = 0.015
     min_order_notional_usdt: float = 5.0
+    #: Execution-policy constraints from the manifest (None = unenforced).
+    #: Production CLI always populates these from StrategyManifest v1 §5.
+    max_slippage_bps: float | None = None
+    max_book_participation: float | None = None
+    min_notional_buffer_mult: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,8 @@ class SimulationArtifactResult:
     max_margin_utilization: float
     sharpe_raw_is: float
     returns_parquet_uri: str
+    #: In-memory per-bar net returns (set only for non-persisted perturbation runs).
+    step_returns: NDArray[np.float64] | None = field(default=None, repr=False, compare=False)
 
 
 class PiTMarketDataLoader(Protocol):
@@ -181,53 +188,64 @@ class Stage07UniversalResearchEngine:
     # Vectorized preparation
     # ------------------------------------------------------------------
     def _prepare_panel(self, lf: pl.LazyFrame) -> pl.DataFrame:
-        required = {"timestamp_us", "symbol", "mark_price", "target_weight"}
+        required = {
+            "timestamp_us",
+            "symbol",
+            "mark_price",
+            "target_weight",
+            "available_at_us",
+            "decision_time_us",
+            "best_bid",
+            "best_ask",
+            "depth_10bps_usdt",
+            "realized_vol_bar",
+            "mark_high",
+            "mark_low",
+            "is_funding_cut",
+        }
         cols = set(lf.collect_schema().names())
         missing = required - cols
+        if "funding_rate" not in cols and "last_funding_rate" not in cols:
+            missing.add("funding_rate|last_funding_rate")
         if missing:
             raise ValueError(f"Aligned panel missing required columns: {sorted(missing)}")
+        # Point-in-Time invariant (AGENTS §2): never simulate on data that was
+        # not yet available at decision time.  Rows violating it are dropped
+        # fail-closed (the DuckDB ASOF panel already guarantees this; the
+        # stage-level filter protects every other loader, incl. calibration).
+        lf = lf.filter(pl.col("available_at_us") <= pl.col("decision_time_us"))
 
         if "best_bid" in cols and "best_ask" in cols:
             lf = lf.with_columns(
                 ((pl.col("best_bid") + pl.col("best_ask")) * 0.5).alias("mid_price"),
                 ((pl.col("best_ask") - pl.col("best_bid")) * 0.5).alias("half_spread"),
             )
-        else:
-            lf = lf.with_columns(
-                pl.col("mark_price").alias("mid_price"),
-                pl.lit(0.0).alias("half_spread"),
-            )
+        else:  # pragma: no cover - required-column check above already raised
+            raise ValueError("Aligned panel missing best_bid/best_ask")
 
         maker_prob = pl.col("maker_fill_prob") if "maker_fill_prob" in cols else pl.lit(0.0)
-        if "depth_10bps_usdt" in cols:
-            depth = pl.col("depth_10bps_usdt").clip(lower_bound=1000.0)
-        else:
-            depth = pl.lit(100_000.0)
-        vol = pl.col("realized_vol_bar") if "realized_vol_bar" in cols else pl.lit(0.002)
+        depth = pl.col("depth_10bps_usdt").clip(lower_bound=1000.0)
+        vol = pl.col("realized_vol_bar")
 
         exprs: list[pl.Expr] = [
             ((1.0 - maker_prob) * pl.col("half_spread")).alias("spread_cost_px"),
-            (
-                self.config.impact_eta
-                * vol
-                * pl.col("mid_price")
-                / depth.sqrt()
-            ).alias("impact_slope"),
+            (self.config.impact_eta * vol * pl.col("mid_price") / depth.sqrt()).alias(
+                "impact_slope"
+            ),
         ]
-        for col, default in (
-            ("mark_high", "mark_price"),
-            ("mark_low", "mark_price"),
-            ("funding_rate", "last_funding_rate"),
-        ):
-            if col not in cols:
-                fallback = default if default in cols else None
-                exprs.append(
-                    (pl.col(fallback) if fallback else pl.lit(0.0)).alias(col)
-                )
-        if "is_funding_cut" not in cols:
-            exprs.append(pl.lit(False).alias("is_funding_cut"))
+        if "funding_rate" not in cols:
+            exprs.append(pl.col("last_funding_rate").alias("funding_rate"))
 
-        return lf.with_columns(exprs).sort(["timestamp_us", "symbol"]).collect()
+        prepared = lf.with_columns(exprs).sort(["symbol", "timestamp_us"]).collect()
+        # Panel gaps (delisted symbol, missing bar) must never become a zero
+        # mark: forward-fill executable prices per symbol, then re-sort for
+        # the matrix pivots.
+        return prepared.with_columns(
+            pl.col("mid_price").forward_fill().over("symbol"),
+            pl.col("mark_price").forward_fill().over("symbol"),
+            pl.col("mark_high").forward_fill().over("symbol"),
+            pl.col("mark_low").forward_fill().over("symbol"),
+        ).sort(["timestamp_us", "symbol"])
 
     def _to_matrix(
         self, df: pl.DataFrame, col: str, symbols: list[str], timestamps: NDArray[np.int64]
@@ -242,12 +260,7 @@ class Stage07UniversalResearchEngine:
         for sym in symbols:
             if sym not in pivot.columns:
                 pivot = pivot.with_columns(pl.lit(None).alias(sym))
-        return (
-            pivot.select(symbols)
-            .fill_null(0.0)
-            .to_numpy()
-            .astype(np.float64, copy=False)
-        )
+        return pivot.select(symbols).fill_null(0.0).to_numpy().astype(np.float64, copy=False)
 
     # ------------------------------------------------------------------
     # Event-driven ledger
@@ -257,6 +270,9 @@ class Stage07UniversalResearchEngine:
         ctx: CampaignContext,
         variant_index: int,
         lf: pl.LazyFrame,
+        *,
+        cost_multiplier: float = 1.0,
+        write_returns: bool = True,
     ) -> SimulationArtifactResult:
         df = self._prepare_panel(lf)
         symbols = df["symbol"].unique(maintain_order=True).to_list()
@@ -274,9 +290,10 @@ class Stage07UniversalResearchEngine:
         funding_rate = self._to_matrix(df, "funding_rate", symbols, timestamps)
         target_weights = self._to_matrix(df, "target_weight", symbols, timestamps)
         maker_prob = self._to_matrix(df, "maker_fill_prob", symbols, timestamps)
+        depth_10bps = self._to_matrix(df, "depth_10bps_usdt", symbols, timestamps)
         is_funding = self._to_matrix(df, "is_funding_cut", symbols, timestamps).astype(bool)
 
-        caps, mmr, ma, max_lev = self._compile_bracket_arrays(symbols)
+        caps, mmr, ma, max_lev, tier_counts = self._compile_bracket_arrays(symbols)
 
         initial_usdt = ctx.initial_capital_brl / self.config.usd_brl_initial_rate
         wallet = initial_usdt
@@ -298,7 +315,7 @@ class Stage07UniversalResearchEngine:
                 worst_mark = np.where(positions > 0.0, mark_low[t], mark_high[t])
                 worst_equity = wallet + float(np.sum(positions * (worst_mark - avg_entry)))
                 worst_notional = np.abs(positions) * worst_mark
-                mm = self._compute_tiered_mm(worst_notional, caps, mmr, ma)
+                mm = self._compute_tiered_mm(worst_notional, caps, mmr, ma, tier_counts)
                 if worst_equity <= mm:
                     liq_fee = float(np.sum(worst_notional)) * self.config.insurance_clearance_fee
                     wallet = max(0.0, worst_equity - liq_fee)
@@ -306,6 +323,8 @@ class Stage07UniversalResearchEngine:
                     avg_entry.fill(0.0)
                     liquidated = True
                     equity_curve[t:] = wallet
+                    if t > 0 and equity_curve[t - 1] > 0.0:
+                        step_returns[t] = (wallet / equity_curve[t - 1]) - 1.0
                     break
 
             # Phase B: 8h funding settlement on positions held at t^-
@@ -322,6 +341,8 @@ class Stage07UniversalResearchEngine:
             if equity <= 0.0:
                 liquidated = True
                 equity_curve[t:] = 0.0
+                if t > 0 and equity_curve[t - 1] > 0.0:
+                    step_returns[t] = -1.0
                 break
 
             desired_notional = target_weights[t] * equity
@@ -338,16 +359,39 @@ class Stage07UniversalResearchEngine:
 
             for i in range(n_assets):
                 dq = delta_q[i]
-                if abs(dq) * mid_px[t, i] < self.config.min_order_notional_usdt:
+                # Reductions that shrink an open position always trade, even
+                # below min-notional (otherwise residuals can never close).
+                is_reduction = abs(positions[i] + dq) < abs(positions[i]) - 1e-12
+                # Book-participation cap: never take more than the configured
+                # fraction of displayed 10bps depth in a single fill.
+                if self.config.max_book_participation is not None and mid_px[t, i] > 0.0:
+                    cap_notional = self.config.max_book_participation * depth_10bps[t, i]
+                    if abs(dq) * mid_px[t, i] > cap_notional:
+                        dq = float(np.sign(dq) * cap_notional / mid_px[t, i])
+                eff_min_notional = (
+                    self.config.min_order_notional_usdt * self.config.min_notional_buffer_mult
+                )
+                if not is_reduction and abs(dq) * mid_px[t, i] < eff_min_notional:
                     continue
                 side = 1.0 if dq > 0.0 else -1.0
                 trade_notional = abs(dq) * mid_px[t, i]
-                slippage = spread_cost[t, i] + impact_slope[t, i] * np.sqrt(trade_notional)
+                slippage = cost_multiplier * (
+                    spread_cost[t, i] + impact_slope[t, i] * np.sqrt(trade_notional)
+                )
+                # Slippage abort (fallback IOC_LIMIT): refuse fills that would
+                # cross more than the manifest's max_slippage_bps.
+                if (
+                    self.config.max_slippage_bps is not None
+                    and mid_px[t, i] > 0.0
+                    and (slippage / mid_px[t, i]) * 10_000.0 > self.config.max_slippage_bps
+                ):
+                    continue
                 exec_px = mid_px[t, i] + side * slippage
 
-                eff_fee = maker_prob[t, i] * self.config.maker_fee + (
-                    1.0 - maker_prob[t, i]
-                ) * self.config.taker_fee
+                eff_fee = cost_multiplier * (
+                    maker_prob[t, i] * self.config.maker_fee
+                    + (1.0 - maker_prob[t, i]) * self.config.taker_fee
+                )
                 fee = abs(dq) * exec_px * eff_fee
                 wallet -= fee
                 total_fees += fee
@@ -356,9 +400,7 @@ class Stage07UniversalResearchEngine:
                 q_prev = positions[i]
                 if q_prev == 0.0 or np.sign(q_prev) == np.sign(dq):
                     new_q = q_prev + dq
-                    avg_entry[i] = (
-                        abs(q_prev) * avg_entry[i] + abs(dq) * exec_px
-                    ) / abs(new_q)
+                    avg_entry[i] = (abs(q_prev) * avg_entry[i] + abs(dq) * exec_px) / abs(new_q)
                     positions[i] = new_q
                 else:
                     closed_qty = min(abs(q_prev), abs(dq))
@@ -381,22 +423,21 @@ class Stage07UniversalResearchEngine:
                 step_returns[t] = (post_equity / equity_curve[t - 1]) - 1.0
 
             cur_notional = np.abs(positions) * mark_px[t]
-            cur_mm = self._compute_tiered_mm(cur_notional, caps, mmr, ma)
+            cur_mm = self._compute_tiered_mm(cur_notional, caps, mmr, ma, tier_counts)
             if post_equity > 0.0:
                 max_util = max(max_util, cur_mm / post_equity)
 
-        out_path = (
-            self._output_dir / f"{ctx.campaign_id}_v{variant_index:03d}_returns.parquet"
-        )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame(
-            {
-                "timestamp_us": timestamps,
-                "equity_usdt": equity_curve,
-                "net_return": step_returns,
-                "liquidated": np.full(n_steps, liquidated, dtype=bool),
-            }
-        ).write_parquet(out_path, compression="zstd", compression_level=3)
+        out_path = self._output_dir / f"{ctx.campaign_id}_v{variant_index:03d}_returns.parquet"
+        if write_returns:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(
+                {
+                    "timestamp_us": timestamps,
+                    "equity_usdt": equity_curve,
+                    "net_return": step_returns,
+                    "liquidated": np.full(n_steps, liquidated, dtype=bool),
+                }
+            ).write_parquet(out_path, compression="zstd", compression_level=3)
 
         tail = step_returns[1:]
         std = float(np.std(tail, ddof=1)) if len(tail) > 1 else 0.0
@@ -414,11 +455,18 @@ class Stage07UniversalResearchEngine:
             max_margin_utilization=max_util,
             sharpe_raw_is=sharpe,
             returns_parquet_uri=str(out_path),
+            step_returns=None if write_returns else step_returns,
         )
 
     def _compile_bracket_arrays(
         self, symbols: list[str]
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    ) -> tuple[
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.int64],
+    ]:
         max_tiers = max(
             (len(self._brackets.get(s, [_DEFAULT_BRACKET])) for s in symbols), default=1
         )
@@ -427,17 +475,19 @@ class Stage07UniversalResearchEngine:
         mmr = np.zeros((n, max_tiers), dtype=np.float64)
         ma = np.zeros((n, max_tiers), dtype=np.float64)
         max_lev = np.ones(n, dtype=np.float64)
+        tier_counts = np.ones(n, dtype=np.int64)
 
         for idx, sym in enumerate(symbols):
             tiers = sorted(
                 self._brackets.get(sym, [_DEFAULT_BRACKET]), key=lambda b: b.notional_cap_usdt
             )
             max_lev[idx] = tiers[0].max_leverage
+            tier_counts[idx] = len(tiers)
             for k, b in enumerate(tiers):
                 caps[idx, k] = b.notional_cap_usdt
                 mmr[idx, k] = b.maint_margin_rate
                 ma[idx, k] = b.maint_amount_usdt
-        return caps, mmr, ma, max_lev
+        return caps, mmr, ma, max_lev, tier_counts
 
     @staticmethod
     def _compute_tiered_mm(
@@ -445,13 +495,58 @@ class Stage07UniversalResearchEngine:
         caps: NDArray[np.float64],
         mmr: NDArray[np.float64],
         ma: NDArray[np.float64],
+        tier_counts: NDArray[np.int64] | None = None,
     ) -> float:
         if len(notionals) == 0:
             return 0.0
-        tier_idx = np.argmax(notionals[:, None] <= caps, axis=1)
         asset_idx = np.arange(len(notionals))
+        if tier_counts is None:
+            tier_counts = np.full(len(notionals), caps.shape[1], dtype=np.int64)
+        in_range = (notionals[:, None] <= caps) & (
+            np.arange(caps.shape[1])[None, :] < tier_counts[:, None]
+        )
+        has_tier = in_range.any(axis=1)
+        tier_idx = np.argmax(in_range, axis=1)
+        # Notional above every real cap (or padded tiers): clamp to the last
+        # real tier instead of silently using tier 0 / a padded inf tier.
+        tier_idx = np.where(has_tier, tier_idx, tier_counts - 1)
         mm = notionals * mmr[asset_idx, tier_idx] - ma[asset_idx, tier_idx]
         return float(np.sum(np.maximum(0.0, mm)))
+
+    def perturbed_winner_sharpe(
+        self,
+        ctx: CampaignContext,
+        variant_index: int,
+        ann_factor: float,
+        *,
+        panel_lf: pl.LazyFrame | None = None,
+    ) -> float:
+        """Gate 8.4 evidence: min(annualised Sharpe of +1-bar-delayed signal,
+        1.5x-cost replay) for one variant.  Perturbation runs never overwrite
+        the base returns parquet (``write_returns=False``)."""
+        if panel_lf is None:
+            if self._loader is None:
+                raise RuntimeError("Perturbation replay requires a PiT panel loader.")
+            panel_lf = self._loader.load_aligned_panel(str(ctx.campaign_id), variant_index)
+        delayed_lf = panel_lf.sort(["symbol", "timestamp_us"]).with_columns(
+            pl.col("target_weight").shift(1).over("symbol").fill_null(0.0)
+        )
+
+        def _ann_sharpe(result: SimulationArtifactResult) -> float:
+            series = result.step_returns
+            if series is None or len(series) < 3:
+                return 0.0
+            tail = series[1:]
+            std = float(np.std(tail, ddof=1))
+            if std <= 1e-12 or not np.isfinite(std):
+                return 0.0
+            return float(np.mean(tail) / std * np.sqrt(ann_factor))
+
+        delayed = self._simulate_single_variant(ctx, variant_index, delayed_lf, write_returns=False)
+        stressed = self._simulate_single_variant(
+            ctx, variant_index, panel_lf, cost_multiplier=1.5, write_returns=False
+        )
+        return min(_ann_sharpe(delayed), _ann_sharpe(stressed))
 
     # ------------------------------------------------------------------
     # Array convenience API (used by calibration and tests)
@@ -508,22 +603,26 @@ class Stage07UniversalResearchEngine:
         funding_rates: NDArray[np.float64],
         is_funding_cut: NDArray[np.bool_],
     ) -> tuple[NDArray[np.float64], bool]:
-        """Lightweight array ledger used by calibration and unit tests."""
+        """Lightweight array ledger used by unit tests only.
+
+        .. deprecated::
+            Calibration and production must use the full panel ledger
+            (``_simulate_single_variant``).  This helper exists for array-level
+            smoke tests; it applies no slippage/bracket tiers and stamps
+            equity at bar t before applying the t -> t+1 move (no look-ahead
+            embedded in the returned artifact).
+        """
         t_len, n_assets = mid_prices.shape
         wallet = float(initial_equity_usdt)
         positions = np.zeros(n_assets, dtype=np.float64)
         equity_curve = np.zeros(t_len, dtype=np.float64)
         liquidated = False
-        fee_rate = (
-            self.config.maker_fee * 0.0 + self.config.taker_fee
-        )  # conservative taker-only
+        fee_rate = self.config.taker_fee  # conservative taker-only
 
         for t in range(t_len):
             px = mid_prices[t]
             notional = np.abs(positions * px)
-            if float(np.sum(notional)) > 0.0 and wallet <= float(
-                np.sum(notional * 0.005)
-            ):
+            if float(np.sum(notional)) > 0.0 and wallet <= float(np.sum(notional * 0.005)):
                 liquidated = True
                 equity_curve[t:] = 0.0
                 break
@@ -537,10 +636,11 @@ class Stage07UniversalResearchEngine:
             valid = np.abs(delta_q * px) >= self.config.min_order_notional_usdt
             delta_q = np.where(valid, delta_q, 0.0)
             wallet -= float(np.sum(np.abs(delta_q * px) * fee_rate))
-            positions += delta_q
+            positions = positions + delta_q
+            # Stamp equity at t (post-trade, pre-move), then carry to t+1.
+            equity_curve[t] = max(0.0, wallet)
             if t + 1 < t_len:
                 wallet += float(np.sum(positions * (mid_prices[t + 1] - px)))
-            equity_curve[t] = max(0.0, wallet)
 
         returns = np.zeros(t_len, dtype=np.float64)
         for t in range(1, t_len):
