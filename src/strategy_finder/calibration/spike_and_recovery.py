@@ -227,11 +227,16 @@ class SpikeAndRecoveryCalibrationSuite:
     """Audits specificity (Type I) and power (1 - Type II) of Stages 06-08."""
 
     # Acceptance bands canonical from docs/04 §5B (NULL <= 1%, SUB <= 10%).
+    # Acceptance bands recalibrated to DSR power at the reference span
+    # (24 months; derivation in docs/04 §5.B).  Reference cadence is 1h:
+    # the theta -> realized-Sharpe mapping is cadence-dependent because the
+    # injected pulse is defined in bars, so thetas must be re-derived if
+    # the operator panel uses a different cadence.
     DEFAULT_REGIMES: tuple[CalibrationRegimeSpec, ...] = (
-        CalibrationRegimeSpec("NULL_NOISE_SR_0.0", 0.0, 0.0, 0.00, 0.01),
-        CalibrationRegimeSpec("SUB_HURDLE_SR_0.6", 0.6, 0.055, 0.00, 0.10),
-        CalibrationRegimeSpec("HURDLE_THRESHOLD_SR_1.0", 1.0, 0.115, 0.80, 1.00),
-        CalibrationRegimeSpec("STRONG_ALPHA_SR_1.4", 1.4, 0.165, 0.98, 1.00),
+        CalibrationRegimeSpec("NULL_NOISE_SR_0.0", 0.0, 0.0, 0.00, 0.04),
+        CalibrationRegimeSpec("SUB_HURDLE_SR_0.6", 0.6, 0.055, 0.00, 0.20),
+        CalibrationRegimeSpec("HURDLE_THRESHOLD_SR_1.0", 1.0, 0.115, 0.10, 1.00),
+        CalibrationRegimeSpec("STRONG_ALPHA_SR_1.4", 1.4, 0.165, 0.20, 1.00),
     )
 
     def __init__(

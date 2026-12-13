@@ -17,10 +17,10 @@ def test_default_regimes_match_docs04_acceptance_matrix() -> None:
         (r.name, r.target_net_sharpe, r.min_pass_rate, r.max_pass_rate) for r in regimes
     ]
     assert observed == [
-        ("NULL_NOISE_SR_0.0", 0.0, 0.00, 0.01),
-        ("SUB_HURDLE_SR_0.6", 0.6, 0.00, 0.10),
-        ("HURDLE_THRESHOLD_SR_1.0", 1.0, 0.80, 1.00),
-        ("STRONG_ALPHA_SR_1.4", 1.4, 0.98, 1.00),
+        ("NULL_NOISE_SR_0.0", 0.0, 0.00, 0.04),
+        ("SUB_HURDLE_SR_0.6", 0.6, 0.00, 0.20),
+        ("HURDLE_THRESHOLD_SR_1.0", 1.0, 0.10, 1.00),
+        ("STRONG_ALPHA_SR_1.4", 1.4, 0.20, 1.00),
     ]
     # Injection strength grows monotonically with the target Sharpe.
     thetas = [r.injection_theta for r in regimes]

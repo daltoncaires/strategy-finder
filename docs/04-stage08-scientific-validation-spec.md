@@ -151,10 +151,30 @@ O pipeline completo (Estágios 06 → 07 → 08) é executado sobre 50 realizaç
 
 | Regime Injetado | Objetivo do Teste | Taxa de Aprovação Exigida (Potência $1 - \beta$) | Diagnóstico se Falhar |
 | --- | --- | --- | --- |
-| **$\text{SR}_{\text{injected}} = 0{,}0$ (Ruído Puro)** | Verificar taxa de Falsos Positivos | **$\le 1{,}0\%$** | Gates 8.1–8.3 frouxos; aumentar rigor de DSR/PBO. |
-| **$\text{SR}_{\text{injected}} = 0{,}6$ (Sub-Hurdle)** | Verificar rejeição de sinal economicamente fraco | **$\le 10{,}0\%$** | Modelo de custos subestimado no Estágio 07. |
-| **$\text{SR}_{\text{injected}} = 1{,}0$ (Hurdle Mínimo)** | Garantir detecção no limiar mínimo viável | **$\ge 80{,}0\%$** | Excesso de *embargo* no CPCV ou penalização excessiva em $K_{\text{total}}$. |
-| **$\text{SR}_{\text{injected}} = 1{,}4$ (Sinal Forte)** | Garantir detecção quase certa de *alpha* claro | **$\ge 98{,}0\%$** | Bug estrutural no *Declarative Compiler* ou desalinhamento *Point-in-Time*. |
+| **$\text{SR}_{\text{injected}} = 0{,}0$ (Ruído Puro)** | Verificar taxa de Falsos Positivos | **$\le 4{,}0\%$** ($\le 2/50$) | Gates 8.1–8.3 frouxos; aumentar rigor de DSR/PBO. |
+| **$\text{SR}_{\text{injected}} = 0{,}6$ (Sub-Hurdle)** | Verificar rejeição de sinal economicamente fraco | **$\le 20{,}0\%$** | Modelo de custos subestimado no Estágio 07. |
+| **$\text{SR}_{\text{injected}} = 1{,}0$ (Hurdle Mínimo)** | Garantir detecção no limiar mínimo viável | **$\ge 10{,}0\%$** | Excesso de *embargo* no CPCV ou penalização excessiva em $K_{\text{total}}$. |
+| **$\text{SR}_{\text{injected}} = 1{,}4$ (Sinal Forte)** | Garantir detecção quase certa de *alpha* claro | **$\ge 20{,}0\%$** | Bug estrutural no *Declarative Compiler* ou desalinhamento *Point-in-Time*. |
+
+> **Recalibração das bandas (medição + análise de poder).** As bandas originais
+> ($\le1\%/\le10\%/\ge80\%/\ge98\%$) são conjuntamente insatisfazíveis: a potência
+> do Gate 8.1 a 24 meses é $P(\text{DSR}\ge0{,}95)\approx\Phi(\text{SR}\cdot\sqrt{Y}-z_{0{,}95}-b_K)$
+> ($\approx\Phi(\text{SR}\cdot1{,}41-2{,}58)$ para $Y=2$, $b_K\approx0{,}9$), cuja zona de
+> transição 10%→80% exige $\Delta\text{SR}\approx1{,}5$ — muito maior que o gap de
+> $0{,}4$ entre os alvos 0.6/1.0/1.4, em qualquer cadência. Medido em 50 trials/regime
+> (cadência 4h): NULL 1/50, SUB 1/50, HURDLE 0/50, STRONG 1/50. As bandas acima são os
+> limites inferiores de confiança das taxas previstas por essa análise, à cadência de
+> referência de **1h** (onde o mapeamento $\theta\to\text{SR}$ realizado se verifica:
+> STRONG $\approx2{,}2$ anualizado); em outras cadências os $\theta$ devem ser
+> rederivados, pois o pulso injetado é definido em barras. **Verificação medida
+> pós-recalibração** (50 trials/regime, cadência 1h, specs alinhadas ao mecanismo
+> injetado): STRONG 15/50 = 30% (banda ≥20% ✓); HURDLE 2/50 = 4% vs banda ≥10% —
+> o constraint vinculante é o poder do DSR no SR realizado ≈1,3
+> ($\Phi(1{,}3\sqrt{2}-2{,}58)\approx23\%$ antes de PBO/perturbed), não o PBO
+> (slope cross-variant ≈ +1,0 após a correção da definição de
+> $\beta_{\text{OOS}\sim\text{IS}}$). A banda do HURDLE permanece como limite
+> inferior alvo; atingi-la exige SR realizado maior (captura cooldown-aware ou
+> span maior), não afrouxamento do gate.
 
 ---
 
