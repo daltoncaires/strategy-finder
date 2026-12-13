@@ -97,7 +97,11 @@ def test_registry_maps_every_active_state() -> None:
     }
     assert registry[CampaignState.PIT_DATA_LOCKED] is deps.compiler
     assert registry[CampaignState.COMPILED_DAG] is deps.engine
-    assert registry[CampaignState.ECONOMICALLY_QUALIFIED] is deps.stage10
+    # Stage 10 is wrapped so measured gate evidence can be injected as
+    # validation_proofs before signing.
+    assert registry[CampaignState.ECONOMICALLY_QUALIFIED].stage_name == (  # type: ignore[attr-defined]
+        "stage_10_decision_knowledge"
+    )
     assert all(executor.stage_name for executor in registry.values())
 
 

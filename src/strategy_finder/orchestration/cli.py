@@ -273,7 +273,9 @@ def etl_fx(
 @app.command("calibrate")
 def calibrate(
     panel: Path = typer.Option(..., help="Real PiT base panel Parquet"),
-    manifest: Path = typer.Option(..., help="StrategyManifest v1 YAML (variant spec)"),
+    manifest: list[Path] = typer.Option(
+        ..., help="StrategyManifest v1 YAML per variant (repeatable; CPCV needs >= 2)"
+    ),
     work_dir: Path = typer.Option(Path("calibration_out")),
     trials: int = typer.Option(50, min=1, help="Trials per regime (docs/04 requires 50)"),
     usd_brl: float = typer.Option(5.5, min=0.0, help="USD/BRL rate for the ledger"),
@@ -301,7 +303,14 @@ def calibrate(
         stage08_config_for,
     )
 
-    spec = CompiledManifestSpec.from_manifest(yaml.safe_load(manifest.read_text("utf-8")))
+    specs = [
+        CompiledManifestSpec.from_manifest(yaml.safe_load(m.read_text("utf-8"))) for m in manifest
+    ]
+    spec = specs[0]
+    if any(s.base_cadence != spec.base_cadence for s in specs[1:]):
+        raise typer.BadParameter(
+            "All calibrate variant manifests must share the same base_cadence."
+        )
     real_panel = pl.read_parquet(panel)
     symbols = real_panel["symbol"].unique().to_list()
     bracket = NotionalMarginBracket(float("inf"), 0.005, 0.0, 100.0)
@@ -314,7 +323,7 @@ def calibrate(
         work_dir=work_dir,
         micro_cfg=MicrostructureConfig(usd_brl_initial_rate=usd_brl),
     )
-    report = suite.run_full_calibration(real_panel, [spec], trials_per_regime=trials)
+    report = suite.run_full_calibration(real_panel, specs, trials_per_regime=trials)
     if register:
         repo, engine = _make_repo(_db_url())
 
@@ -576,6 +585,8 @@ def _build_deps(config: CampaignConfig | dict[str, Any], repo: Any = None) -> An
             usd_brl_initial_rate=sim_usd_brl,
             max_slippage_bps=_exec_policy.get("max_slippage_bps"),
             max_book_participation=_exec_policy.get("max_book_participation"),
+            fallback_action=_exec_policy.get("fallback_action"),
+            reduce_only_on_exit=bool(_exec_policy.get("reduce_only_on_exit", False)),
             min_notional_buffer_mult=float(_sizing.get("min_notional_buffer_mult", 1.0)),
         ),
         variant_indices=cfg.variant_indices,

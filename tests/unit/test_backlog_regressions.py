@@ -36,12 +36,15 @@ from strategy_finder.stages.s01_economic_intelligence import IntelligenceBrief
 from strategy_finder.stages.s02_hypothesis_factory import (
     Stage02HypothesisFactory,
 )
+from strategy_finder.stages.s03_feasibility import ExchangeContractSpec, evaluate_per_contract
 from strategy_finder.stages.s05_pit_data import Stage05PitDataLock
 from strategy_finder.stages.s06_declarative_compiler import (
     CompiledManifestSpec,
     DagNodeSpec,
+    ExecutionPolicySpec,
     ParityVerificationSpec,
     Stage06DeclarativeCompiler,
+    _parse_rebalance_days,
 )
 from strategy_finder.stages.s07_research_engine import (
     MicrostructureConfig,
@@ -56,6 +59,7 @@ from strategy_finder.stages.s09_economic_qualification import (
     BRLAccountingInputs,
     Stage09EconomicQualification,
 )
+from strategy_finder.stages.s10_decision_knowledge import Stage10DecisionKnowledge
 
 VALID_HASH = "a" * 64
 
@@ -592,3 +596,229 @@ async def test_runner_rejects_non_outcome_from_stage() -> None:
     runner = ScientificPipelineRunner(_Repo(ctx), {CampaignState.INTELLIGENCE_DRAFT: bad_stage})  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="not StageOutcome"):
         await runner.run_campaign_until_stop(ctx.campaign_id)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: S10 proofs, Stage 03 per-contract, rolling universe, execution policy
+# ---------------------------------------------------------------------------
+
+
+def _valid_manifest_yaml(artifact_id: str = "art_stage2") -> str:
+    import yaml as _yaml
+
+    doc = {
+        "schema_version": "strategy_manifest.v1",
+        "base_cadence": "5m",
+        "universe_filter": UniverseFilterSpec(1e8, 2.0, 1e5, 180, 10).__dict__,
+        "feature_dag": {
+            "warmup_bars": 5,
+            "nodes": [
+                {"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"], "params": {"lag": 1}}
+            ],
+        },
+        "signal_and_sizing": {
+            "entry_long_expr": "ret_1b > 0.0",
+            "entry_short_expr": "ret_1b < 0.0",
+            "exit_long_expr": "ret_1b <= 0.0",
+            "exit_short_expr": "ret_1b >= 0.0",
+            "sizing": {"method": "EQUAL_WEIGHT"},
+        },
+        "parity_verification": {
+            "test_cases": [
+                {
+                    "timestamp_utc": "2026-10-15T08:00:00Z",
+                    "symbol": "BTCUSDT",
+                    "expected_nodes": {"ret_1b": 0.0},
+                    "expected_signal": "FLAT",
+                    "expected_target_weight": 0.0,
+                }
+            ]
+        },
+        "metadata": {
+            "artifact_id": artifact_id,
+            "validation_proofs": {"oos_sharpe": 0.0, "deflated_sharpe_ratio": 0.0},
+        },
+    }
+    return _yaml.safe_dump(doc)
+
+
+class _ProofBuilder:
+    async def build_manifest_yaml(self, ctx: CampaignContext) -> str:
+        return _valid_manifest_yaml()
+
+
+class _ProofSigner:
+    COMPILER_NAMESPACE = "strategy-finder.manifest.v1"
+
+    def sign_manifest(self, manifest_yaml: str, signer_identity: str, namespace: str) -> object:
+        return SimpleNamespace(
+            payload_sha256="d" * 64, signer_identity=signer_identity, signature_blob="sig"
+        )
+
+    def verify_manifest_signature(self, manifest_yaml: str, envelope: object) -> bool:
+        return True
+
+
+@pytest.mark.asyncio
+async def test_stage10_injects_measured_validation_proofs() -> None:
+    stage = Stage10DecisionKnowledge(
+        manifest_builder=_ProofBuilder(),  # type: ignore[arg-type]
+        signer=_ProofSigner(),  # type: ignore[arg-type]
+        validation_proofs_provider=lambda ctx: {
+            "oos_sharpe": 1.234,
+            "deflated_sharpe_ratio": 0.987,
+            "dataset_merkle_root": "sha256:" + "a" * 64,
+        },
+    )
+    outcome = await stage.execute(_ctx(CampaignState.ECONOMICALLY_QUALIFIED))
+    manifest_yaml = outcome.evidence_payload["manifest_yaml"]
+    assert "1.234" in manifest_yaml
+    assert "0.987" in manifest_yaml
+    assert (
+        "00000000"
+        not in manifest_yaml.split("validation_proofs")[1].split("dataset_merkle_root")[0]
+    )
+
+
+def _contract(
+    symbol: str, *, adv: float = 1e9, vol: float = 0.01, min_notional: float = 5.0
+) -> ExchangeContractSpec:
+    return ExchangeContractSpec(
+        symbol=symbol,
+        min_notional_usdt=min_notional,
+        step_size=0.001,
+        tick_size=0.01,
+        mark_price_usdt=100.0,
+        median_spread_bps=1.0,
+        bar_volatility_pct=vol,
+        adv_30d_usdt=adv,
+    )
+
+
+def test_stage03_per_contract_pass_and_capacity_reject() -> None:
+    outcome = evaluate_per_contract(
+        [_contract("BTCUSDT"), _contract("ETHUSDT")],
+        initial_capital_brl=50_000.0,
+        usd_brl_rate=5.0,
+        max_gross_leverage=2.0,
+        target_concurrent_positions=2,
+        maker_ratio=0.5,
+        avg_holding_bars=25.0,
+    )
+    assert outcome.next_state == CampaignState.FEASIBILITY_PASSED
+    assert outcome.evidence_payload["tradable_contracts_count"] == 2
+
+    rejected = evaluate_per_contract(
+        [_contract("BTCUSDT", min_notional=1e9)],
+        initial_capital_brl=50_000.0,
+        usd_brl_rate=5.0,
+        max_gross_leverage=2.0,
+        target_concurrent_positions=1,
+        maker_ratio=0.5,
+        avg_holding_bars=25.0,
+    )
+    assert rejected.next_state == CampaignState.REJECTED_FEASIBILITY
+    assert rejected.failure_taxonomy == "INSUFFICIENT_CAPACITY"
+
+    empty = evaluate_per_contract(
+        [],
+        initial_capital_brl=50_000.0,
+        usd_brl_rate=5.0,
+        max_gross_leverage=2.0,
+        target_concurrent_positions=1,
+        maker_ratio=0.5,
+        avg_holding_bars=25.0,
+    )
+    assert empty.next_state == CampaignState.REJECTED_FEASIBILITY
+
+
+def test_rebalance_days_parse() -> None:
+    assert _parse_rebalance_days("30d") == 30
+    assert _parse_rebalance_days(None) == 30
+    with pytest.raises(ValueError, match="rebalance_cadence"):
+        _parse_rebalance_days("weekly")
+
+
+def test_execution_policy_fallback_validation() -> None:
+    assert ExecutionPolicySpec(fallback_action="IOC_LIMIT").fallback_action == "IOC_LIMIT"
+    with pytest.raises(ValidationError):
+        ExecutionPolicySpec(fallback_action="TAKE_LIQUIDITY")  # type: ignore[arg-type]
+
+
+def test_maker_only_fallback_blocks_non_maker_fills(tmp_path: Path) -> None:
+    engine = Stage07UniversalResearchEngine(
+        MicrostructureConfig(
+            usd_brl_initial_rate=5.5, fallback_action="MAKER_ONLY", reduce_only_on_exit=True
+        ),
+        output_dir=tmp_path,
+    )
+    result = engine._simulate_single_variant(_ctx(CampaignState.COMPILED_DAG), 0, _pit_panel())
+    # _pit_panel carries no maker_fill_prob -> maker_prob defaults to 0.
+    assert result.total_trades == 0
+
+
+@pytest.mark.asyncio
+async def test_stage06_rolling_universe_unions_rebalance_resolutions() -> None:
+    from tests.unit.test_stage06_compiler import _panel, _spec_with_nodes
+
+    class _RollingLakehouse:
+        def __init__(self) -> None:
+            self.calls: list[datetime] = []
+
+        def resolve_rolling_universe(self, as_of_utc: datetime, spec: object) -> list[str]:
+            self.calls.append(as_of_utc)
+            return ["BTCUSDT"] if len(self.calls) == 1 else ["ETHUSDT"]
+
+        loaded_symbols: list[str] = []
+
+        def load_point_in_time_panel(
+            self,
+            symbols: list[str],
+            cadence: str,
+            start_utc: datetime,
+            end_utc: datetime,
+            decision_offset_ms: int,
+        ) -> pl.LazyFrame:  # noqa: E501
+            self.loaded_symbols = list(symbols)
+            return _panel()
+
+    class _Store:
+        async def load_campaign_manifest_yaml(
+            self, campaign_id: str
+        ) -> tuple[str, datetime, datetime]:
+            import yaml as _yaml
+
+            spec = _spec_with_nodes(
+                [{"id": "ret_1b", "op": "LOG_RETURN", "inputs": ["close"], "params": {"lag": 1}}],
+                parity={
+                    "test_cases": [
+                        {
+                            "timestamp_utc": "2024-01-01T00:00:00Z",
+                            "symbol": "BTCUSDT",
+                            "expected_nodes": {"ret_1b": 0.0},
+                            "expected_signal": "FLAT",
+                            "expected_target_weight": 0.0,
+                        }
+                    ]
+                },
+            )
+            # Window beyond the fake panel timestamps is fine: execute only
+            # collects lazily through the fake store; parity will fail unless
+            # the timestamp exists, so instead assert on the resolution call
+            # pattern by expecting the REJECTED parity outcome OR compiled.
+            return (
+                _yaml.safe_dump(spec.model_dump(mode="json")),
+                datetime(2023, 11, 14, tzinfo=UTC),
+                datetime(2024, 1, 20, tzinfo=UTC),
+            )
+
+        async def save_compiled_panel_cache(self, campaign_id: str, lf: pl.LazyFrame) -> str:
+            return "cache/x.parquet"
+
+    lakehouse = _RollingLakehouse()
+    compiler = Stage06DeclarativeCompiler(lakehouse=lakehouse, manifest_store=_Store())  # type: ignore[arg-type]
+    await compiler.execute(_ctx(CampaignState.PIT_DATA_LOCKED))
+    # Two resolutions (start + 30d would exceed window end Jan20? start Nov14
+    # +30d = Dec14 <= Jan20 -> 2 resolutions; +60d = Jan13 <= Jan20 -> 3).
+    assert len(lakehouse.calls) >= 2
+    assert lakehouse.loaded_symbols == ["BTCUSDT", "ETHUSDT"]

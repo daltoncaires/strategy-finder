@@ -45,6 +45,8 @@ class MicrostructureConfig:
     max_slippage_bps: float | None = None
     max_book_participation: float | None = None
     min_notional_buffer_mult: float = 1.0
+    fallback_action: str | None = None
+    reduce_only_on_exit: bool = False
 
 
 @dataclass(frozen=True)
@@ -368,6 +370,18 @@ class Stage07UniversalResearchEngine:
                     cap_notional = self.config.max_book_participation * depth_10bps[t, i]
                     if abs(dq) * mid_px[t, i] > cap_notional:
                         dq = float(np.sign(dq) * cap_notional / mid_px[t, i])
+                # reduce_only_on_exit: on flat-target (exit) bars, only
+                # trades that shrink the open position are allowed.
+                if (
+                    self.config.reduce_only_on_exit
+                    and target_weights[t, i] == 0.0
+                    and positions[i] != 0.0
+                    and abs(positions[i] + dq) > abs(positions[i])
+                ):
+                    continue
+                # MAKER_ONLY fallback: refuse fills with no maker probability.
+                if self.config.fallback_action == "MAKER_ONLY" and maker_prob[t, i] <= 0.0:
+                    continue
                 eff_min_notional = (
                     self.config.min_order_notional_usdt * self.config.min_notional_buffer_mult
                 )

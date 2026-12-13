@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -26,6 +26,7 @@ from strategy_finder.stages.s02_hypothesis_factory import (
     Stage02HypothesisFactory,
 )
 from strategy_finder.stages.s03_feasibility import (
+    ExchangeContractSpec,
     FeasibilityInput,
     Stage03EconomicFeasibility,
 )
@@ -107,6 +108,13 @@ class PipelineDependencies:
     stage08_last_bundle: ReturnsBundle | None = None
     derive_econ_from_sim: bool = True
     macro_overrides: dict[str, float] | None = None
+    #: Measured gate evidence (Stages 05/08/09) injected into the signed
+    #: manifest's validation_proofs by Stage 10.  Mutated by the registry
+    #: wrappers below as each gate completes within this process.
+    last_gate_evidence: dict[str, object] = field(default_factory=dict)
+    #: When supplied, Stage 03 runs the docs/12 per-contract gate instead of
+    #: the scalar approximation (capital comes from the campaign context).
+    feasibility_contracts: list[ExchangeContractSpec] | None = None
 
 
 def _brief_to_blueprint(brief: IntelligenceBrief) -> CandidateHypothesisBlueprint:
@@ -141,6 +149,23 @@ def _best_variant_from_bundle(bundle: ReturnsBundle) -> np.ndarray:
     return bundle.matrix[:, bundle.best_variant_idx]
 
 
+def _proofs_snapshot(evidence: dict[str, object]) -> dict[str, object]:
+    """Map captured gate evidence onto StrategyManifest validation_proofs keys."""
+    proofs: dict[str, object] = {}
+    mapping = {
+        "oos_sharpe": "oos_sharpe",
+        "dsr": "deflated_sharpe_ratio",
+        "pbo": "pbo_probability",
+        "delta_r_brl_annualized": "delta_r_brl_annualized",
+        "max_drawdown_oos": "max_drawdown_oos",
+        "dataset_merkle_root": "dataset_merkle_root",
+    }
+    for src, dst in mapping.items():
+        if src in evidence and evidence[src] is not None:
+            proofs[dst] = evidence[src]
+    return proofs
+
+
 def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, object]:
     """Assemble the state -> executor registry for :class:`ScientificPipelineRunner`."""
     s01 = Stage01EconomicIntelligence()
@@ -170,13 +195,29 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
             calibration_passed=calibration_passed,
         )
 
+    def _record_stage05(outcome: StageOutcome) -> StageOutcome:
+        root = outcome.evidence_payload.get("dataset_merkle_root")
+        if root:
+            deps.last_gate_evidence["dataset_merkle_root"] = f"sha256:{root}"
+        return outcome
+
+    def _run_stage03(ctx: CampaignContext) -> StageOutcome:
+        if deps.feasibility_contracts:
+            ctx_capital = float(getattr(ctx, "initial_capital_brl", 0.0) or 0.0)
+            return s03.execute_per_contract(
+                deps.feasibility_contracts,
+                deps.feasibility_input,
+                initial_capital_brl=ctx_capital or None,
+            )
+        return s03.execute(deps.feasibility_input)
+
     def _run_stage05(_ctx: CampaignContext) -> StageOutcome | Awaitable[StageOutcome]:
         if deps.calibration_lookup is None:
-            return _stage05_outcome(deps.calibration_passed)
+            return _record_stage05(_stage05_outcome(deps.calibration_passed))
 
         async def _checked() -> StageOutcome:
             passed = await deps.calibration_lookup(deps.calibration_hash)  # type: ignore[misc]
-            return _stage05_outcome(passed)
+            return _record_stage05(_stage05_outcome(passed))
 
         return _checked()
 
@@ -227,12 +268,19 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
             )
 
         def _finish(historical: int) -> StageOutcome:
-            return validator.evaluate(
+            outcome = validator.evaluate(
                 matrix,
                 best_variant_idx=best_idx,
                 historical_independent_trials=historical,
                 perturbed_oos_sharpe=perturbed,
             )
+            for key in ("dsr", "pbo", "median_oos_sharpe"):
+                if key in outcome.evidence_payload:
+                    deps.last_gate_evidence[key] = outcome.evidence_payload[key]
+            deps.last_gate_evidence["oos_sharpe"] = outcome.evidence_payload.get(
+                "median_oos_sharpe"
+            )
+            return outcome
 
         historical = deps.stage08_historical_trials
         if historical == 0 and deps.stage08_historical_trials_provider is not None:
@@ -247,6 +295,12 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
                 return _later()
             historical = int(provided)
         return _finish(historical)
+
+    def _run_stage10(ctx: CampaignContext) -> StageOutcome | Awaitable[StageOutcome]:
+        setter = getattr(deps.stage10, "set_validation_proofs_provider", None)
+        if callable(setter):
+            setter(lambda _ctx: _proofs_snapshot(deps.last_gate_evidence))
+        return deps.stage10.execute(ctx)
 
     def _run_stage09(ctx: CampaignContext) -> StageOutcome:
         inputs = deps.econ_inputs
@@ -305,7 +359,17 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
             if deps.macro_overrides:
                 overrides.update(deps.macro_overrides)
             inputs = dataclasses.replace(inputs, **overrides)
-        return s09.evaluate(inputs)
+        outcome = s09.evaluate(inputs)
+        ev = outcome.evidence_payload
+        if "max_drawdown_oos" in ev:
+            deps.last_gate_evidence["max_drawdown_oos"] = ev["max_drawdown_oos"]
+        delta = ev.get("delta_r_brl_hedged")
+        horizon = float(getattr(inputs, "horizon_years", 0.0) or 0.0)
+        if isinstance(delta, (int, float)) and horizon > 0:
+            deps.last_gate_evidence["delta_r_brl_annualized"] = round(
+                float((1.0 + float(delta)) ** (1.0 / horizon) - 1.0), 6
+            )
+        return outcome
 
     return {
         CampaignState.INTELLIGENCE_DRAFT: _CallableStage(
@@ -313,8 +377,7 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
             _run_stage01,
         ),
         CampaignState.HYPOTHESIS_FORMULATED: _CallableStage(
-            "stage_03_economic_feasibility",
-            lambda ctx: s03.execute(deps.feasibility_input),
+            "stage_03_economic_feasibility", _run_stage03
         ),
         CampaignState.FEASIBILITY_PASSED: _CallableStage(
             "stage_04_campaign_designer",
@@ -345,5 +408,7 @@ def build_stage_registry(deps: PipelineDependencies) -> dict[CampaignState, obje
             "stage_09_economic_qualification",
             _run_stage09,
         ),
-        CampaignState.ECONOMICALLY_QUALIFIED: deps.stage10,
+        CampaignState.ECONOMICALLY_QUALIFIED: _CallableStage(
+            "stage_10_decision_knowledge", _run_stage10
+        ),
     }

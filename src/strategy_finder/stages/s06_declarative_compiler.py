@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import operator
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, Literal, Protocol
@@ -133,6 +133,15 @@ class ParityVerificationSpec(BaseModel):
     test_cases: list[GoldenTestCase] = Field(default_factory=list)
 
 
+def _parse_rebalance_days(value: object) -> int:
+    if value is None:
+        return 30
+    text = str(value).strip().lower()
+    if text.endswith("d") and text[:-1].isdigit():
+        return max(1, int(text[:-1]))
+    raise ValueError(f"Unsupported rebalance_cadence: {value!r} (expected e.g. '30d')")
+
+
 def _expr_names(expr_str: str) -> set[str]:
     normalized = re.sub(r"\b(AND|OR|NOT)\b", lambda m: m.group(1).lower(), expr_str)
     tree = ast.parse(normalized, mode="eval")
@@ -144,7 +153,10 @@ class ExecutionPolicySpec(BaseModel):
 
     maker_offset_bps: float = Field(default=0.5, ge=0.0)
     maker_timeout_ms: int | None = Field(default=None, ge=0)
-    fallback_action: str | None = None
+    #: IOC_LIMIT (skip fills breaching max_slippage_bps) or MAKER_ONLY
+    #: (skip fills with no maker probability).  maker_timeout_ms is enforced
+    #: by the live bot, not the simulator (fills are instantaneous there).
+    fallback_action: Literal["IOC_LIMIT", "MAKER_ONLY"] | None = None
     max_slippage_bps: float | None = Field(default=None, ge=0.0)
     max_book_participation: float | None = Field(default=None, gt=0.0, le=1.0)
     reduce_only_on_exit: bool = False
@@ -156,6 +168,8 @@ class CompiledManifestSpec(BaseModel):
     schema_version: Literal["strategy_manifest.v1"]
     base_cadence: Literal["1m", "5m", "15m", "1h", "4h"] = "5m"
     decision_offset_ms: int = Field(default=150, ge=0, le=5000)
+    #: Rolling-universe rebalance interval in days (docs/02 universe_selector).
+    universe_rebalance_days: int = Field(default=30, ge=1, le=3650)
     universe_filter: UniverseFilterSpec
     feature_dag: FeatureDagSpec
     signal_and_sizing: SignalAndSizingSpec
@@ -227,6 +241,9 @@ class CompiledManifestSpec(BaseModel):
             "schema_version": document["schema_version"],
             "base_cadence": clock.get("base_cadence", "5m"),
             "decision_offset_ms": clock.get("decision_offset_ms", 150),
+            "universe_rebalance_days": _parse_rebalance_days(
+                (clock.get("universe_selector") or {}).get("rebalance_cadence")
+            ),
             "universe_filter": (clock.get("universe_selector") or {}).get("constraints") or {},
             "feature_dag": document["feature_dag"],
             "signal_and_sizing": {
@@ -460,7 +477,23 @@ class Stage06DeclarativeCompiler:
         )
         spec = CompiledManifestSpec.from_manifest(yaml.safe_load(raw_yaml))
 
-        symbols = self._lakehouse.resolve_rolling_universe(start_utc, spec.universe_filter)
+        # Rolling universe: re-resolve eligibility at each rebalance date in
+        # the window and load the union.  Symbols listed mid-window therefore
+        # appear in the panel from their listing on; symbols dropped
+        # mid-window simply stop contributing bars (Stage 07 forward-fills
+        # price gaps instead of fabricating zero marks).
+        resolution_dates: list[datetime] = []
+        cursor = start_utc
+        while cursor <= end_utc and len(resolution_dates) < 366:
+            resolution_dates.append(cursor)
+            cursor = cursor + timedelta(days=spec.universe_rebalance_days)
+        symbols: list[str] = []
+        seen: set[str] = set()
+        for as_of in resolution_dates:
+            for symbol in self._lakehouse.resolve_rolling_universe(as_of, spec.universe_filter):
+                if symbol not in seen:
+                    seen.add(symbol)
+                    symbols.append(symbol)
         if not symbols:
             return StageOutcome(
                 next_state=CampaignState.REJECTED_DATA_INADMISSIBLE,
@@ -494,6 +527,8 @@ class Stage06DeclarativeCompiler:
             evidence_payload={
                 "universe_count": len(symbols),
                 "symbols": symbols,
+                "universe_resolution_count": len(resolution_dates),
+                "universe_rebalance_days": spec.universe_rebalance_days,
                 "dag_node_count": len(spec.feature_dag.nodes),
                 "compiled_panel_uri": cache_uri,
             },
